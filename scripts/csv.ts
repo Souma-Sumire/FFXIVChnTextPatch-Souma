@@ -22,6 +22,8 @@ const CSV_PATHS = {
   cn: path.join(DATAMINING_ROOT, "chs"),
   ja: path.join(DATAMINING_ROOT, "ja"),
   en: path.join(DATAMINING_ROOT, "en"),
+  de: path.join(DATAMINING_ROOT, "de"),
+  fr: path.join(DATAMINING_ROOT, "fr"),
 } as const;
 const OUTPUT_PATH = path.resolve(import.meta.dirname, "../resource/rawexd");
 const RESOURCE_PATH = path.resolve(import.meta.dirname, "../resource");
@@ -303,6 +305,8 @@ function buildPairOverrides(params: {
 function checkKTGTypeWordMissing(params: {
   jaRows: string[][];
   enMap: Map<string, Record<string, string>>;
+  deMap: Map<string, Record<string, string>>;
+  frMap: Map<string, Record<string, string>>;
   outRows: string[][];
   targetCols: string[];
 }): void {
@@ -330,24 +334,37 @@ function checkKTGTypeWordMissing(params: {
 
     const jaText = (jaIdx0 !== -1 ? r[jaIdx0] : "") ?? "";
     const enText = params.enMap.get(key)?.["0"] ?? "";
+    const deText = params.deMap.get(key)?.["0"] ?? "";
+    const frText = params.frMap.get(key)?.["0"] ?? "";
     const outEntry = outMap.get(key);
     const cnText = outEntry?.["0"] ?? "";
     const pinyinText = outEntry?.["1"] ?? "";
 
-    if (!jaText && !enText) continue;
+    if (!jaText && !enText && !deText && !frText) continue;
 
     if (!cnText || KANA_REG.test(cnText)) {
-      warnings.push(`  - [Key ${key}] 国际服有内容但汉化缺失 (日: "${jaText}", 英: "${enText}")`);
+      warnings.push(
+        `  - [Key ${key}] 国际服有内容但汉化缺失 (日: "${jaText}", 英: "${enText}", 德: "${deText}", 法: "${frText}")`,
+      );
     } else if (!pinyinText) {
       warnings.push(`  - [Key ${key}] 缺少击键拼音 (词条: "${cnText}")`);
     }
   }
 
-  for (const [enKey, enVals] of params.enMap.entries()) {
-    if (TOP_KEYS.has(enKey) || outMap.has(enKey)) continue;
-    const enText = enVals["0"] ?? "";
-    if (enText) {
-      warnings.push(`  - [Key ${enKey}] 英文端存在新条目但数据表未收录 (英: "${enText}")`);
+  const extraMaps: Array<[string, Map<string, Record<string, string>>]> = [
+    ["英文", params.enMap],
+    ["德文", params.deMap],
+    ["法文", params.frMap],
+  ];
+  const reportedExtra = new Set<string>();
+  for (const [langLabel, langMap] of extraMaps) {
+    for (const [k, vals] of langMap.entries()) {
+      if (TOP_KEYS.has(k) || outMap.has(k) || reportedExtra.has(k)) continue;
+      const text = vals["0"] ?? "";
+      if (text) {
+        reportedExtra.add(k);
+        warnings.push(`  - [Key ${k}] ${langLabel}端存在新条目但数据表未收录 (${langLabel}: "${text}")`);
+      }
     }
   }
 
@@ -444,7 +461,9 @@ function processRootCsv(fileName: string): void {
   fs.writeFileSync(soumaPath, serializeCsv(outRows), "utf8");
 
   if (fileName === "KTGTypeWordTextData.csv") {
-    checkKTGTypeWordMissing({ jaRows, enMap, outRows, targetCols });
+    const deMap = readCsvRowMap(path.join(CSV_PATHS.de, fileName), targetCols);
+    const frMap = readCsvRowMap(path.join(CSV_PATHS.fr, fileName), targetCols);
+    checkKTGTypeWordMissing({ jaRows, enMap, deMap, frMap, outRows, targetCols });
   }
 }
 
