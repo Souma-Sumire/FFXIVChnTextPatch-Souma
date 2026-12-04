@@ -47,3 +47,14 @@ pnpm run csv
 请下载后24小时内删除
 使用汉化补丁属于修改客户端行为，使用者需自愿承担风险
 ```
+
+## Star 趋势
+
+<a href="https://www.star-history.com/#Souma-Sumire/FFXIVChnTextPatch-Souma&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Souma-Sumire/FFXIVChnTextPatch-Souma&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=Souma-Sumire/FFXIVChnTextPatch-Souma&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=Souma-Sumire/FFXIVChnTextPatch-Souma&type=Date" />
+  </picture>
+</a>
+
