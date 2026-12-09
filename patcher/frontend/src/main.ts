@@ -8998,7 +8998,9 @@ function wireRuntimeEvents(): void {
               el.csvSyncBar.style.width = "0%";
               el.csvSummary.textContent = "内置词条 已就绪";
             }
-          } else if (!bootstrap?.csv.selected) {
+          } else if (current.stage !== "done" && !bootstrap?.csv.selected) {
+            // 终态（资源已更新／资源已是最新）不点亮选择器：它排在字体阶段之后，
+            // 再刷一遍会让人以为词条又重下了一次。
             clearFontPackProgress();
             el.csvTrigger.classList.add("is-syncing");
             const detail = current.detail || "同步资源";

@@ -175,9 +175,9 @@ func (u *Updater) Provision(ctx context.Context, resourceDir string, progress Pr
 	}
 
 	if !fontFresh {
-		progress("verify", "校验字体包", 0, 0)
+		progress("font", "校验字体包", 0, 0)
 		if bundleDirMatchesWithProgress(resourceDir, "font.zip", remote.Font, func(done, total int64) {
-			progress("verify", "校验字体包", done, total)
+			progress("font", "校验字体包", done, total)
 		}) {
 			// 包与解压目录都可信，只是还没留下指纹：记下来，下不为例。
 			next.Font = captureFontStamp(resourceDir, remote)
