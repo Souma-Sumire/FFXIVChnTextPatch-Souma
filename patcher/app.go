@@ -2177,6 +2177,13 @@ func (a *App) StartPatch(req PatchRequest) (resp PatchResponse, err error) {
 		sqpackDesc = filepath.Join(req.GameDir, "game", "sqpack", "ffxiv")
 	}
 	a.emitDiag("=== 开始汉化 === 请求：%s | sqpack=%s", patchRequestSummary(req), sqpackDesc)
+	// failureReported 记录失败原因是否已经以用户可见的级别输出过。
+	// 诊断行不算：它只进「复制调试信息」，日志窗口里看不到，用户会以为什么都没发生。
+	failureReported := false
+	reportFailure := func(format string, args ...any) {
+		failureReported = true
+		a.emitError(logTagPatch, format, args...)
+	}
 	defer func() {
 		state := "成功"
 		if err != nil {
@@ -2210,6 +2217,11 @@ func (a *App) StartPatch(req PatchRequest) (resp PatchResponse, err error) {
 			parts = append(parts, fmt.Sprintf("下载=%s", strings.Join(resp.Downloaded, "、")))
 		}
 		a.emitDiag("%s", strings.Join(parts, " | "))
+		// 提前返回的错误（忙碌互斥、游戏未关闭、区服不符、字体来源不可用等）
+		// 原先只有诊断行，这里统一补一条错误日志，避免界面上一片安静。
+		if err != nil && !resp.Cancelled && !failureReported {
+			reportFailure("汉化失败：%v", err)
+		}
 	}()
 	if req.GameDir == "" {
 		return resp, errors.New("请先选择游戏目录")
@@ -2591,7 +2603,7 @@ func (a *App) StartPatch(req PatchRequest) (resp PatchResponse, err error) {
 			if cancelled {
 				a.emitWarn(logTagPatch, "已取消汉化，正在撤回本次写入…")
 			} else {
-				a.emitError(logTagPatch, "汉化失败：%v，正在撤回本次写入…", err)
+				reportFailure("汉化失败：%v，正在撤回本次写入…", err)
 			}
 			changed, rbErr := revertWrites(undos)
 			a.emitDiag("汉化撤回：已撤回=%d文件 | 错误=%v", changed, rbErr)
@@ -2619,9 +2631,9 @@ func (a *App) StartPatch(req PatchRequest) (resp PatchResponse, err error) {
 		case cancelled:
 			a.emitInfo(logTagPatch, "已取消汉化，未修改文件")
 		case restoredOriginals:
-			a.emitError(logTagPatch, "汉化失败：%v（客户端已还原为原版）", err)
+			reportFailure("汉化失败：%v（客户端已还原为原版）", err)
 		default:
-			a.emitError(logTagPatch, "汉化失败：%v", err)
+			reportFailure("汉化失败：%v", err)
 		}
 		resp.Cancelled = cancelled
 		if cancelled {
@@ -2675,6 +2687,11 @@ func (a *App) StartPatch(req PatchRequest) (resp PatchResponse, err error) {
 func (a *App) RestoreOriginal(gameDir, language string, restoreText, restoreFont bool) (resp RestoreResponse, err error) {
 	started := time.Now()
 	a.emitDiag("=== 开始还原 === 目录=%s | 区服=%s | 文本=%t | 字体=%t", gameDir, language, restoreText, restoreFont)
+	failureReported := false
+	reportFailure := func(format string, args ...any) {
+		failureReported = true
+		a.emitError(logTagRestore, format, args...)
+	}
 	defer func() {
 		state := "成功"
 		if err != nil {
@@ -2694,6 +2711,10 @@ func (a *App) RestoreOriginal(gameDir, language string, restoreText, restoreFont
 			parts = append(parts, fmt.Sprintf("错误=%v", err))
 		}
 		a.emitDiag("%s", strings.Join(parts, " | "))
+		// 与汉化一致：提前返回的错误也要有一条用户可见的日志。
+		if err != nil && !resp.Cancelled && !failureReported {
+			reportFailure("还原失败：%v", err)
+		}
 	}()
 	if gameDir == "" {
 		return resp, errors.New("请先选择游戏目录")
@@ -2781,7 +2802,7 @@ func (a *App) RestoreOriginal(gameDir, language string, restoreText, restoreFont
 			resp.Cancelled = true
 			return resp, nil
 		}
-		a.emitError(logTagRestore, "还原失败：%v", err)
+		reportFailure("还原失败：%v", err)
 		return resp, err
 	}
 	resp.Restored = restored

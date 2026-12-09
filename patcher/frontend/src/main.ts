@@ -895,6 +895,13 @@ function logDiag(message: string): void {
   log(message, "diag");
 }
 
+// visibleLogCount 只统计会显示在日志窗口里的条目。
+// 诊断行也进 logEntries，但它只在「复制调试信息」里可见；
+// 拿 logEntries 的总长度判断「后端已经报过错」会让真正的错误被静默掉。
+function visibleLogCount(): number {
+  return logEntries.reduce((count, entry) => (entry.level === "diag" ? count : count + 1), 0);
+}
+
 function handleBackendLog(payload: unknown): void {
   if (isRecord(payload) && typeof payload.message === "string") {
     log(
@@ -7830,13 +7837,13 @@ function wireEvents(): void {
       showToast({ kind: "error", title: "无法还原", description: "请至少勾选一项要还原的内容" });
       return;
     }
-    const logCountBefore = logEntries.length;
+    const logCountBefore = visibleLogCount();
     try {
       toggleConsole(true);
       setBusy(true, restoreText && restoreFont ? "正在还原官方原版文件…" : restoreText ? "正在还原文本…" : "正在还原字体…");
       const resp = await call("RestoreOriginal", currentGameDir(), config.language, restoreText, restoreFont);
       if (resp.cancelled) {
-        if (logEntries.length === logCountBefore) {
+        if (visibleLogCount() === logCountBefore) {
           log("已取消还原", "info", "还原");
         }
         return;
@@ -7848,7 +7855,7 @@ function wireEvents(): void {
       }
       await refreshGameInfo();
     } catch (error) {
-      if (logEntries.length === logCountBefore) {
+      if (visibleLogCount() === logCountBefore) {
         log(`还原失败：${describeError(error)}`, "error", "还原");
       }
     } finally {
@@ -7908,7 +7915,7 @@ function wireEvents(): void {
     if (el.btnPatchText) el.btnPatchText.textContent = "停止汉化";
     el.btnPatch.disabled = false;
 
-    const logCountBefore = logEntries.length;
+    const logCountBefore = visibleLogCount();
     try {
       toggleConsole(true);
       setBusy(true, "正在汉化…");
@@ -7928,7 +7935,7 @@ function wireEvents(): void {
 
       const resp = await call("StartPatch", req);
       if (resp.cancelled) {
-        if (logEntries.length === logCountBefore) {
+        if (visibleLogCount() === logCountBefore) {
           log("已取消汉化", "info", "汉化");
         }
         return;
@@ -7948,7 +7955,7 @@ function wireEvents(): void {
       await reloadCSVContext();
       await reloadRules();
     } catch (error) {
-      if (logEntries.length === logCountBefore) {
+      if (visibleLogCount() === logCountBefore) {
         log(`汉化失败：${describeError(error)}`, "error", "汉化");
       }
     } finally {
