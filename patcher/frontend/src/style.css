@@ -1346,8 +1346,8 @@ svg {
   color: var(--text);
 }
 
-/* 构建里没有字体编译组件时，整行开关置灰并禁止交互。 */
-.toggle-control-label.disabled {
+/* 开关本身只能改光标，忙碌或不可选时整行跟着置灰，才看得出已经锁住。 */
+.toggle-control-label:has(input:disabled) {
   opacity: 0.45;
   cursor: not-allowed;
 }
@@ -4376,6 +4376,7 @@ body.row-resizing * {
 }
 
 .font-source-inline.disabled {
+  opacity: 0.5;
   cursor: not-allowed;
 }
 
