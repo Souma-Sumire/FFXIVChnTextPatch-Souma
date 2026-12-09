@@ -2329,15 +2329,12 @@ function renderCSVTrigger(): void {
     return;
   }
   const invalid = !csvSelectionValid();
-  const pending = !ctx.selected && !ctx.resourceReady;
   const syncFailed = !ctx.selected && builtinSyncFailed;
   el.csvSummary.textContent = ctx.selected
     ? `${csvDisplayName(ctx.selected)}${invalid ? "（已失效）" : ""}`
     : syncFailed
       ? "内置词条（同步失败）"
-      : pending
-        ? "内置词条（未同步）"
-        : "内置词条";
+      : "内置词条";
   setTip(
     el.csvTrigger,
     !ctx.selected && syncFailed ? "上次同步失败，点击「开始汉化」时将自动重试" : null,
