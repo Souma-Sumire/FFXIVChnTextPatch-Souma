@@ -42,6 +42,7 @@ type Rule interface {
 type Registry struct {
 	rules   []Rule
 	enabled map[string]bool
+	active  []Rule
 }
 
 // NewRegistry 以规则默认开关状态创建注册表。不可用的规则一律保持关闭。
@@ -55,6 +56,7 @@ func NewRegistry(rules []Rule) *Registry {
 		r.rules = append(r.rules, rule)
 		r.enabled[rule.ID()] = meta.DefaultOn && meta.Status == RuleStatusOK
 	}
+	r.rebuildActive()
 	return r
 }
 
@@ -67,7 +69,20 @@ func (r *Registry) SetEnabled(id string, on bool) {
 		return
 	}
 	r.enabled[id] = on
+	r.rebuildActive()
 }
+
+func (r *Registry) rebuildActive() {
+	r.active = r.active[:0]
+	for _, rule := range r.rules {
+		if r.enabled[rule.ID()] {
+			r.active = append(r.active, rule)
+		}
+	}
+}
+
+// HasEnabled 返回是否存在至少一条已启用的规则。
+func (r *Registry) HasEnabled() bool { return len(r.active) > 0 }
 
 func (r *Registry) available(id string) bool {
 	for _, rule := range r.rules {
@@ -93,10 +108,7 @@ func (r *Registry) List() []RuleMeta {
 // Apply 依次执行已开启的规则，返回最终字符串。
 func (r *Registry) Apply(ctx *CellContext) string {
 	cur := ctx.TargetStr
-	for _, rule := range r.rules {
-		if !r.enabled[rule.ID()] {
-			continue
-		}
+	for _, rule := range r.active {
 		ctx.TargetStr = cur
 		cur = rule.Apply(ctx)
 	}

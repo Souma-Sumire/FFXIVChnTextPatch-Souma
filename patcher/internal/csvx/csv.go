@@ -75,10 +75,23 @@ func parse(data []byte, strict bool) ([][]string, error) {
 			if i < n && s[i] == '"' {
 				quoteStart := i
 				i++
-				var b strings.Builder
-				closed := false
-				for i < n {
-					if s[i] == '"' {
+				contentStart := i
+				// 快路径：多数引号字段不含 "" 转义，直接跳到闭合引号并零拷贝切片。
+				if rel := strings.IndexByte(s[i:], '"'); rel >= 0 && (i+rel+1 >= n || s[i+rel+1] != '"') {
+					val = s[contentStart : i+rel]
+					i = i + rel + 1
+				} else {
+					var b strings.Builder
+					closed := false
+					for i < n {
+						rel := strings.IndexByte(s[i:], '"')
+						if rel < 0 {
+							b.WriteString(s[i:])
+							i = n
+							break
+						}
+						b.WriteString(s[i : i+rel])
+						i += rel
 						if i+1 < n && s[i+1] == '"' {
 							b.WriteByte('"')
 							i += 2
@@ -88,23 +101,21 @@ func parse(data []byte, strict bool) ([][]string, error) {
 						closed = true
 						break
 					}
-					b.WriteByte(s[i])
-					i++
-				}
-				if !closed {
-					if strict {
-						return nil, fmt.Errorf("第 %d 行存在未闭合的引号字段", len(rows)+1)
-					}
-					// 宽松模式只保留到本行结尾，避免把后续行吞进同一个字段。
-					if nl := strings.IndexByte(s[quoteStart:], '\n'); nl >= 0 {
-						val = strings.TrimRight(s[quoteStart+1:quoteStart+nl], "\r")
-						i = quoteStart + nl
+					if !closed {
+						if strict {
+							return nil, fmt.Errorf("第 %d 行存在未闭合的引号字段", len(rows)+1)
+						}
+						// 宽松模式只保留到本行结尾，避免把后续行吞进同一个字段。
+						if nl := strings.IndexByte(s[quoteStart:], '\n'); nl >= 0 {
+							val = strings.TrimRight(s[quoteStart+1:quoteStart+nl], "\r")
+							i = quoteStart + nl
+						} else {
+							val = b.String()
+							i = n
+						}
 					} else {
 						val = b.String()
-						i = n
 					}
-				} else {
-					val = b.String()
 				}
 				for i < n && (s[i] == ' ' || s[i] == '\t') {
 					i++

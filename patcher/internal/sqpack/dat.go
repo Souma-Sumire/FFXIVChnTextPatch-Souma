@@ -8,7 +8,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 )
+
+var flateReaderPool = sync.Pool{
+	New: func() any {
+		return flate.NewReader(bytes.NewReader(nil))
+	},
+}
 
 // ErrEmptyDatBlock 表示该偏移处的 dat 块未填充数据（全 0 占位符）。
 var ErrEmptyDatBlock = errors.New("dat 块为空占位符")
@@ -112,11 +119,80 @@ func (d *DatFile) extractType2(fileOffset, headerLength int64, fileSize, blockCo
 	if err != nil {
 		return nil, err
 	}
+
+	// 计算块跨度以尝试一次性读盘，减少每块 2 次 ReadAt 系统调用；异常布局回退到逐块读取。
+	baseOff := fileOffset + headerLength
+	var minOff, maxEnd int64
+	canBatch := true
+	for i := 0; i < int(blockCount); i++ {
+		p := i * 8
+		off := int64(le32(table[p:]))
+		blkSize := int64(binary.LittleEndian.Uint16(table[p+4:]))
+		if off < 0 || blkSize < 16 {
+			canBatch = false
+			break
+		}
+		if i == 0 || off < minOff {
+			minOff = off
+		}
+		if end := off + blkSize; end > maxEnd {
+			maxEnd = end
+		}
+	}
+	if canBatch && maxEnd > minOff && maxEnd-minOff <= maxDecompressedFileSize &&
+		baseOff+minOff >= 0 && baseOff+maxEnd <= d.size {
+		rawBuf, err := d.readAt(baseOff+minOff, int(maxEnd-minOff))
+		if err == nil {
+			pos := 0
+			batchOK := true
+			for i := 0; i < int(blockCount); i++ {
+				p := i * 8
+				rel := int64(le32(table[p:])) - minOff
+				if rel < 0 || rel+16 > int64(len(rawBuf)) {
+					batchOK = false
+					break
+				}
+				hdr := rawBuf[rel : rel+16]
+				compressedSize := int(le32(hdr[8:]))
+				decompressedSize := int(le32(hdr[12:]))
+				if decompressedSize < 0 || compressedSize < 0 ||
+					compressedSize > maxDecompressedFileSize || decompressedSize > maxDecompressedFileSize {
+					return nil, fmt.Errorf("dat (%s, off=%d) 子块尺寸非法: compressed=%d decompressed=%d",
+						d.f.Name(), baseOff+minOff+rel+16, compressedSize, decompressedSize)
+				}
+				raw := compressedSize == 32000 || decompressedSize == 1
+				readSize := compressedSize
+				if raw {
+					readSize = decompressedSize
+				}
+				dataStart := rel + 16
+				if dataStart+int64(readSize) > int64(len(rawBuf)) {
+					batchOK = false
+					break
+				}
+				if pos+decompressedSize > len(out) {
+					return nil, fmt.Errorf("type2 块越界: pos=%d len=%d total=%d", pos, decompressedSize, len(out))
+				}
+				if raw {
+					copy(out[pos:pos+readSize], rawBuf[dataStart:dataStart+int64(readSize)])
+				} else {
+					if err := inflateInto(out[pos:pos+decompressedSize], rawBuf[dataStart:dataStart+int64(readSize)]); err != nil {
+						return nil, fmt.Errorf("dat (%s, off=%d) Deflate 解压失败: %w", d.f.Name(), baseOff+minOff+dataStart, err)
+					}
+				}
+				pos += decompressedSize
+			}
+			if batchOK {
+				return out, nil
+			}
+		}
+	}
+
 	pos := 0
 	for i := 0; i < int(blockCount); i++ {
 		p := i * 8
 		offset := le32(table[p:])
-		block, err := d.readBlock(fileOffset + headerLength + int64(offset))
+		block, err := d.readBlock(baseOff + int64(offset))
 		if err != nil {
 			return nil, err
 		}
@@ -281,10 +357,21 @@ func (d *DatFile) readBlockAt(dataOff int64, compressedSize, decompressedSize in
 		return nil, err
 	}
 	out := make([]byte, decompressedSize)
-	r := flate.NewReader(bytes.NewReader(compr))
-	defer r.Close()
-	if _, err := io.ReadFull(r, out); err != nil {
+	if err := inflateInto(out, compr); err != nil {
 		return nil, fmt.Errorf("dat (%s, off=%d) Deflate 解压失败: %w", d.f.Name(), dataOff, err)
 	}
 	return out, nil
+}
+
+func inflateInto(dst, compr []byte) error {
+	var br bytes.Reader
+	br.Reset(compr)
+	r := flateReaderPool.Get().(io.ReadCloser)
+	defer flateReaderPool.Put(r)
+	if err := r.(flate.Resetter).Reset(&br, nil); err != nil {
+		return err
+	}
+	_, err := io.ReadFull(r, dst)
+	_ = r.Close()
+	return err
 }

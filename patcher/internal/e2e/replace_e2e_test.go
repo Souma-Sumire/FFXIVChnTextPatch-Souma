@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Souma-Sumire/FFXIVChnTextPatch-Souma/patcher/internal/pipeline"
 	"github.com/Souma-Sumire/FFXIVChnTextPatch-Souma/patcher/internal/replace"
@@ -63,6 +64,7 @@ func TestReplacePipelineSelfConsistent(t *testing.T) {
 		rules.SetEnabled(meta.ID, false)
 	}
 
+	fontStart := time.Now()
 	fontStats, err := replace.ReplaceFont(fontIndexPath, fontDir, nil)
 	if err != nil {
 		t.Fatalf("ReplaceFont 失败: %v", err)
@@ -70,8 +72,11 @@ func TestReplacePipelineSelfConsistent(t *testing.T) {
 	if fontStats.Files == 0 {
 		t.Fatal("ReplaceFont 未处理任何字体")
 	}
+	t.Logf("ReplaceFont: files=%d appended=%d bytes (%s)",
+		fontStats.Files, fontStats.AppendedBytes, time.Since(fontStart).Round(time.Millisecond))
 
 	for _, lang := range []string{"ja", "en"} {
+		langStart := time.Now()
 		stats, err := replace.ReplaceEXDF(replace.Options{
 			TextIndexPath:  textIndexPath,
 			CSVResourceDir: csvDir,
@@ -84,8 +89,8 @@ func TestReplacePipelineSelfConsistent(t *testing.T) {
 		if stats.Files == 0 || stats.Entries == 0 {
 			t.Fatalf("ReplaceEXDF(%s) 统计异常: %+v", lang, stats)
 		}
-		t.Logf("ReplaceEXDF(%s): tables=%d files=%d entries=%d appended=%d bytes",
-			lang, stats.Tables, stats.Files, stats.Entries, stats.AppendedBytes)
+		t.Logf("ReplaceEXDF(%s): tables=%d files=%d entries=%d appended=%d bytes (%s)",
+			lang, stats.Tables, stats.Files, stats.Entries, stats.AppendedBytes, time.Since(langStart).Round(time.Millisecond))
 	}
 
 	verifyTextBlocks(t, textIndexPath, origTextDatSize)

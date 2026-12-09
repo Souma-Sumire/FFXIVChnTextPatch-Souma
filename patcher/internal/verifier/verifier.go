@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Souma-Sumire/FFXIVChnTextPatch-Souma/patcher/internal/region"
@@ -392,6 +394,11 @@ func IsBackupComplete(meta *BackupMeta, backupDir string, version string) bool {
 	if meta == nil || meta.Version != version || len(meta.Files) == 0 {
 		return false
 	}
+	type checkItem struct {
+		path string
+		want FileHash
+	}
+	items := make([]checkItem, 0, len(AllFiles))
 	for _, name := range AllFiles {
 		want, ok := meta.Files[name]
 		if !ok || want.SHA256 == "" {
@@ -402,12 +409,25 @@ func IsBackupComplete(meta *BackupMeta, backupDir string, version string) bool {
 		if err != nil || fi.Size() != want.Size {
 			return false
 		}
-		got, err := HashFile(p)
-		if err != nil || !strings.EqualFold(got.SHA256, want.SHA256) {
-			return false
-		}
+		items = append(items, checkItem{path: p, want: want})
 	}
-	return true
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	for _, item := range items {
+		wg.Add(1)
+		go func(it checkItem) {
+			defer wg.Done()
+			if failed.Load() {
+				return
+			}
+			got, err := HashFile(it.path)
+			if err != nil || !strings.EqualFold(got.SHA256, it.want.SHA256) {
+				failed.Store(true)
+			}
+		}(item)
+	}
+	wg.Wait()
+	return !failed.Load()
 }
 
 func downloadAndCreateBackup(ctx context.Context, cfg Config, release *Release, sqpackDir, backupDir, version, regionName string, result *Result) (*BackupMeta, error) {
@@ -510,17 +530,27 @@ func RestoreFiles(ctx context.Context, backupDir, sqpackDir string, files []stri
 		if _, err := os.Stat(src); err != nil {
 			return restored, fmt.Errorf("备份文件缺失 (%s): %w", name, err)
 		}
-		want := ""
+		var wantHash FileHash
 		if meta != nil {
 			if h, ok := meta.Files[name]; ok {
-				want = h.SHA256
+				wantHash = h
 			}
 		}
+		want := wantHash.SHA256
 		if want == "" {
 			return restored, fmt.Errorf("备份清单中缺少 %s 的哈希记录", name)
 		}
-		if dstHash, err := HashFile(dst); err == nil && strings.EqualFold(want, dstHash.SHA256) {
-			continue
+		// 尺寸已变化时必然与原版不同，直接跳过数百 MB 的整文件 SHA256 计算。
+		sameSize := true
+		if wantHash.Size > 0 {
+			if fi, err := os.Stat(dst); err != nil || fi.Size() != wantHash.Size {
+				sameSize = false
+			}
+		}
+		if sameSize {
+			if dstHash, err := HashFile(dst); err == nil && strings.EqualFold(want, dstHash.SHA256) {
+				continue
+			}
 		}
 		if onRestore != nil {
 			onRestore(name)

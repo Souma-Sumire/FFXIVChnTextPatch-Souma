@@ -12,35 +12,29 @@ type Entry struct {
 	Data  []byte
 }
 
-// NewEntry 按 datasetChunkSize 切分一条 EXDF 行数据。
+// NewEntry 按 datasetChunkSize 切分一条 EXDF 行数据（零拷贝视图，调用方不得原地修改）。
 func NewEntry(data []byte, datasetChunkSize int) *Entry {
 	if datasetChunkSize < 0 || len(data) < datasetChunkSize {
-		return &Entry{Chunk: []byte{}, Data: []byte{}}
+		return &Entry{}
 	}
-	chunk := make([]byte, datasetChunkSize)
-	copy(chunk, data[:datasetChunkSize])
-	full := make([]byte, len(data))
-	copy(full, data)
-	return &Entry{Chunk: chunk, Data: full}
+	return &Entry{Chunk: data[:datasetChunkSize], Data: data}
 }
 
-// GetString 读取 chunk 中 offset 处的 Big-Endian 字符串偏移，并返回对应的 UTF-8 字节（不含结尾 0）。
+// GetString 读取 chunk 中 offset 处的 Big-Endian 字符串偏移，并返回对应的 UTF-8 字节视图（不含结尾 0）。
 func (e *Entry) GetString(offset int) []byte {
 	if offset < 0 || offset+4 > len(e.Chunk) {
-		return []byte{}
+		return nil
 	}
 	stringOffset := int(int32(binary.BigEndian.Uint32(e.Chunk[offset:])))
 	start := len(e.Chunk) + stringOffset
 	if start < 0 || start >= len(e.Data) {
-		return []byte{}
+		return nil
 	}
 	end := start
 	for end < len(e.Data) && e.Data[end] != 0 {
 		end++
 	}
-	out := make([]byte, end-start)
-	copy(out, e.Data[start:end])
-	return out
+	return e.Data[start:end]
 }
 
 // File 对应旧版 EXDFFile。
@@ -85,9 +79,7 @@ func ParseEXDF(data []byte) (*File, error) {
 		if size < 0 || start+size > len(data) {
 			return nil, fmt.Errorf("EXDF 行数据越界: row=%d size=%d", rowIndex, size)
 		}
-		entry := make([]byte, size)
-		copy(entry, data[start:start+size])
-		f.Entries[rowIndex] = entry
+		f.Entries[rowIndex] = data[start : start+size]
 	}
 	return f, nil
 }

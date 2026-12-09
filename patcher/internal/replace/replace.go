@@ -2,6 +2,7 @@
 package replace
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -9,9 +10,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Souma-Sumire/FFXIVChnTextPatch-Souma/patcher/internal/csvx"
 	"github.com/Souma-Sumire/FFXIVChnTextPatch-Souma/patcher/internal/exd"
@@ -100,136 +103,272 @@ func ReplaceEXDF(opts Options) (Stats, error) {
 		datLength += int64(len(pad))
 		stats.AppendedBytes += int64(len(pad))
 	}
+	if _, err := datFile.Seek(datLength, io.SeekStart); err != nil {
+		return stats, fmt.Errorf("定位 dat0 (%s) 写入起点失败: %w", dat0Path, err)
+	}
+	datWriter := bufio.NewWriterSize(datFile, 4<<20)
 
 	fileList, err := readRootExl(opts.TextIndexPath, index)
 	if err != nil {
 		return stats, err
 	}
 	skipFiles := strings.Split(strings.ToLower(opts.SkipFiles), "|")
-	cache := newDatCache()
-	defer cache.Close()
-	pending := make([]pendingOffset, 0, 256)
+	pending := make([]pendingOffset, 0, 1024)
 
-	targetLangs := opts.TargetLanguages
-	if len(targetLangs) == 0 {
+	rawTargetLangs := opts.TargetLanguages
+	if len(rawTargetLangs) == 0 {
 		if opts.SourceLanguage != "" {
-			targetLangs = []string{opts.SourceLanguage}
+			rawTargetLangs = []string{opts.SourceLanguage}
 		} else {
-			targetLangs = []string{"JA"}
+			rawTargetLangs = []string{"JA"}
 		}
 	}
-	for idx, exhPath := range fileList {
-		if opts.Context != nil && opts.Context.Err() != nil {
-			return stats, opts.Context.Err()
-		}
+	targetLangs := make([]string, len(rawTargetLangs))
+	for i, l := range rawTargetLangs {
+		targetLangs[i] = strings.ToUpper(strings.TrimSpace(l))
+	}
+
+	absCSVBase, err := filepath.Abs(opts.CSVResourceDir)
+	if err != nil {
+		return stats, fmt.Errorf("解析 CSV 目录失败: %w", err)
+	}
+
+	type builtEXDF struct {
+		entry   *sqpack.IndexFile
+		name    string
+		block   []byte
+		entries int
+	}
+	type tableJob struct {
+		exhPath string
+	}
+	type tableResult struct {
+		exhPath string
+		blocks  []builtEXDF
+		logs    []string
+		matched bool
+		err     error
+	}
+
+	parentCtx := opts.Context
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	workCtx, cancelWork := context.WithCancel(parentCtx)
+	defer cancelWork()
+
+	processTable := func(cache *datCache, exhPath string) tableResult {
+		res := tableResult{exhPath: exhPath}
 		if !strings.HasSuffix(strings.ToUpper(exhPath), ".EXH") {
-			continue
+			return res
 		}
-		replaceFileName := strings.ToLower(exhPath[:strings.LastIndex(exhPath, ".")])
-		opts.Progress(idx+1, len(fileList), exhPath)
+		dotIdx := strings.LastIndex(exhPath, ".")
+		replaceFileName := strings.ToLower(exhPath[:dotIdx])
 		if shouldSkip(replaceFileName, skipFiles) {
-			continue
+			return res
 		}
 		if len(opts.IncludeFiles) > 0 && !opts.IncludeFiles[replaceFileName] {
-			continue
+			return res
 		}
 
-		filePatch := exhPath[:strings.LastIndex(exhPath, "/")]
-		fileName := exhPath[strings.LastIndex(exhPath, "/")+1:]
+		slashIdx := strings.LastIndex(exhPath, "/")
+		filePatch := exhPath[:slashIdx]
+		fileName := exhPath[slashIdx+1:]
 
-		folderCRC := sqpack.ComputeCRCString(filePatch)
-		folder := index.Folders[folderCRC]
+		folder := index.Folders[sqpack.ComputeCRCString(filePatch)]
 		if folder == nil {
-			continue
+			return res
 		}
 		exhEntry := folder.Files[sqpack.ComputeCRCString(fileName)]
 		if exhEntry == nil {
-			continue
+			return res
 		}
 		exhData, err := cache.extract(opts.TextIndexPath, exhEntry.DataOffset)
 		if err != nil {
-			opts.Log("读取 EXH 失败 %s: %v", exhPath, err)
-			continue
+			res.logs = append(res.logs, fmt.Sprintf("读取 EXH 失败 %s: %v", exhPath, err))
+			return res
 		}
 		exh, err := exd.ParseEXHF(exhData)
 		if err != nil {
-			opts.Log("解析 EXH 失败 %s: %v", exhPath, err)
-			continue
+			res.logs = append(res.logs, fmt.Sprintf("解析 EXH 失败 %s: %v", exhPath, err))
+			return res
 		}
 		if len(exh.Langs) == 0 || len(exh.Pages) == 0 || exh.Variant > 1 {
-			continue
+			return res
 		}
-
-		dotIdx := strings.LastIndex(exhPath, ".")
 		if dotIdx <= 4 {
-			continue
+			return res
 		}
 		csvRel := exhPath[4:dotIdx]
-		csvPath, ok := safeJoinUnder(opts.CSVResourceDir, filepath.FromSlash(csvRel)+".csv")
+		csvPath, ok := safeJoinUnderAbs(absCSVBase, filepath.FromSlash(csvRel)+".csv")
 		if !ok {
-			opts.Log("跳过异常路径 %s", exhPath)
-			continue
+			res.logs = append(res.logs, fmt.Sprintf("跳过异常路径 %s", exhPath))
+			return res
 		}
+
+		type exdTarget struct {
+			name  string
+			entry *sqpack.IndexFile
+		}
+		targets := make([]exdTarget, 0, len(exh.Pages)*len(targetLangs))
+		for _, page := range exh.Pages {
+			for _, langSuffix := range targetLangs {
+				exdFileName := strings.Replace(fileName, ".EXH",
+					fmt.Sprintf("_%d_%s.EXD", page.PageNum, langSuffix), 1)
+				if exdEntry := folder.Files[sqpack.ComputeCRCString(exdFileName)]; exdEntry != nil {
+					targets = append(targets, exdTarget{name: exdFileName, entry: exdEntry})
+				}
+			}
+		}
+
 		offsetMap, dataMap, err := loadCSV(csvPath)
 		if err != nil {
 			// 自定义词条目录允许只包含部分表，缺文件属于预期情况，不逐表刷日志。
 			if !(opts.QuietMissingCSV && errors.Is(err, os.ErrNotExist)) {
-				opts.Log("跳过 %s: %v", exhPath, err)
+				res.logs = append(res.logs, fmt.Sprintf("跳过 %s: %v", exhPath, err))
 			}
+			return res
+		}
+
+		res.matched = true
+		res.blocks = make([]builtEXDF, 0, len(targets))
+		for _, tgt := range targets {
+			if err := workCtx.Err(); err != nil {
+				res.err = err
+				return res
+			}
+			exdData, err := cache.extract(opts.TextIndexPath, tgt.entry.DataOffset)
+			if err != nil {
+				if !errors.Is(err, sqpack.ErrEmptyDatBlock) {
+					res.logs = append(res.logs, fmt.Sprintf("读取 EXD 失败 %s: %v", tgt.name, err))
+				}
+				continue
+			}
+			exdFile, err := exd.ParseEXDF(exdData)
+			if err != nil {
+				res.logs = append(res.logs, fmt.Sprintf("解析 EXD 失败 %s: %v", tgt.name, err))
+				continue
+			}
+			newEntries, count, err := buildEntries(exh, exdFile, csvRel, offsetMap, dataMap, opts.Rules)
+			if err != nil {
+				res.logs = append(res.logs, fmt.Sprintf("构建 %s 失败: %v", tgt.name, err))
+				continue
+			}
+			exdfBytes, err := exd.BuildEXDF(newEntries)
+			if err != nil {
+				res.err = fmt.Errorf("封装 EXDF (%s) 失败: %w", tgt.name, err)
+				return res
+			}
+			block, err := sqpack.BuildBinaryBlock(exdfBytes)
+			if err != nil {
+				res.err = fmt.Errorf("压缩二进制块 (%s) 失败: %w", tgt.name, err)
+				return res
+			}
+			res.blocks = append(res.blocks, builtEXDF{
+				entry:   tgt.entry,
+				name:    tgt.name,
+				block:   block,
+				entries: count,
+			})
+		}
+		return res
+	}
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	jobs := make(chan tableJob, workers*2)
+	results := make(chan tableResult, workers*2)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// 每个 worker 独立持有只读 dat 句柄，避免 Windows 上共享 *os.File.ReadAt 的内部锁争抢。
+			cache := newDatCache()
+			defer cache.Close()
+			for job := range jobs {
+				if workCtx.Err() != nil {
+					return
+				}
+				res := processTable(cache, job.exhPath)
+				select {
+				case results <- res:
+				case <-workCtx.Done():
+					return
+				}
+			}
+		}()
+	}
+
+	go func() {
+		defer close(jobs)
+		for _, exhPath := range fileList {
+			select {
+			case jobs <- tableJob{exhPath: exhPath}:
+			case <-workCtx.Done():
+				return
+			}
+		}
+	}()
+
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	doneCount := 0
+	var firstErr error
+	for res := range results {
+		doneCount++
+		if firstErr != nil {
 			continue
 		}
-
-		for _, page := range exh.Pages {
-			for _, langItem := range targetLangs {
-				langSuffix := strings.ToUpper(strings.TrimSpace(langItem))
-				exdFileName := strings.Replace(fileName, ".EXH",
-					fmt.Sprintf("_%d_%s.EXD", page.PageNum, langSuffix), 1)
-				exdEntry := folder.Files[sqpack.ComputeCRCString(exdFileName)]
-				if exdEntry == nil {
-					continue
-				}
-				exdData, err := cache.extract(opts.TextIndexPath, exdEntry.DataOffset)
-				if err != nil {
-					if !errors.Is(err, sqpack.ErrEmptyDatBlock) {
-						opts.Log("读取 EXD 失败 %s: %v", exdFileName, err)
-					}
-					continue
-				}
-				exdFile, err := exd.ParseEXDF(exdData)
-				if err != nil {
-					opts.Log("解析 EXD 失败 %s: %v", exdFileName, err)
-					continue
-				}
-
-				newEntries, count, err := buildEntries(exh, exdFile, csvRel, offsetMap, dataMap, opts.Rules)
-				if err != nil {
-					opts.Log("构建 %s 失败: %v", exdFileName, err)
-					continue
-				}
-				exdfBytes, err := exd.BuildEXDF(newEntries)
-				if err != nil {
-					return stats, fmt.Errorf("封装 EXDF (%s) 失败: %w", exdFileName, err)
-				}
-				block, err := sqpack.BuildBinaryBlock(exdfBytes)
-				if err != nil {
-					return stats, fmt.Errorf("压缩二进制块 (%s) 失败: %w", exdFileName, err)
-				}
-
-				if datLength+int64(len(block)) > maxDatFileSize {
-					return stats, fmt.Errorf("dat0 (%s) 追加后将超过 2GB 上限 (%d 字节)，请先还原原版客户端后重新汉化", dat0Path, datLength+int64(len(block)))
-				}
-				opts.Undo.MarkDatWritten()
-				if _, err := datFile.WriteAt(block, datLength); err != nil {
-					return stats, fmt.Errorf("写入 dat0 (%s, %s, off=%d) 失败: %w", dat0Path, exdFileName, datLength, err)
-				}
-				pending = append(pending, pendingOffset{entry: exdEntry, offset: datLength / 8})
-				datLength += int64(len(block))
-				stats.AppendedBytes += int64(len(block))
-				stats.Files++
-				stats.Entries += count
-			}
+		for _, msg := range res.logs {
+			opts.Log("%s", msg)
 		}
-		stats.Tables++
+		if strings.HasSuffix(strings.ToUpper(res.exhPath), ".EXH") {
+			opts.Progress(doneCount, len(fileList), res.exhPath)
+		}
+		if res.err != nil {
+			firstErr = res.err
+			cancelWork()
+			continue
+		}
+		for _, b := range res.blocks {
+			if datLength+int64(len(b.block)) > maxDatFileSize {
+				firstErr = fmt.Errorf("dat0 (%s) 追加后将超过 2GB 上限 (%d 字节)，请先还原原版客户端后重新汉化", dat0Path, datLength+int64(len(b.block)))
+				cancelWork()
+				break
+			}
+			opts.Undo.MarkDatWritten()
+			if _, err := datWriter.Write(b.block); err != nil {
+				firstErr = fmt.Errorf("写入 dat0 (%s, %s, off=%d) 失败: %w", dat0Path, b.name, datLength, err)
+				cancelWork()
+				break
+			}
+			pending = append(pending, pendingOffset{entry: b.entry, offset: datLength / 8})
+			datLength += int64(len(b.block))
+			stats.AppendedBytes += int64(len(b.block))
+			stats.Files++
+			stats.Entries += b.entries
+		}
+		if firstErr == nil && res.matched {
+			stats.Tables++
+		}
+	}
+	if firstErr != nil {
+		_ = datWriter.Flush()
+		return stats, firstErr
+	}
+	if err := parentCtx.Err(); err != nil {
+		_ = datWriter.Flush()
+		return stats, err
+	}
+	if err := datWriter.Flush(); err != nil {
+		return stats, fmt.Errorf("刷新 dat0 (%s) 写入缓冲失败: %w", dat0Path, err)
 	}
 	if err := commitIndexOffsets(datFile, indexFile, pending, opts.Undo); err != nil {
 		return stats, err
@@ -277,53 +416,74 @@ func buildEntries(exh *exd.EXHF, file *exd.File, tableName string,
 	}
 	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
 
-	out := make(map[int32][]byte, len(file.Entries))
-	processed := 0
-	for _, rowIndex := range keys {
-		entry := exd.NewEntry(file.Entries[rowIndex], int(exh.DatasetChunkSize))
-		if len(entry.Data) == 0 {
-			out[rowIndex] = file.Entries[rowIndex]
+	type strCol struct {
+		offset int
+		col    int
+		hasCol bool
+	}
+	strCols := make([]strCol, 0, len(exh.Datasets))
+	for _, dataset := range exh.Datasets {
+		if dataset.Type != 0 {
 			continue
 		}
-		chunk := make([]byte, len(entry.Chunk))
+		off := int(dataset.Offset)
+		col, ok := offsetMap[off]
+		strCols = append(strCols, strCol{offset: off, col: col, hasCol: ok && col >= 0})
+	}
+
+	hasRules := rules != nil && rules.HasEnabled()
+	out := make(map[int32][]byte, len(file.Entries))
+	processed := 0
+	var chunkBuf []byte
+	var newString []byte
+	var ctx pipeline.CellContext
+
+	for _, rowIndex := range keys {
+		rawEntry := file.Entries[rowIndex]
+		entry := exd.NewEntry(rawEntry, int(exh.DatasetChunkSize))
+		if len(entry.Data) == 0 {
+			out[rowIndex] = rawEntry
+			continue
+		}
+		if cap(chunkBuf) < len(entry.Chunk) {
+			chunkBuf = make([]byte, len(entry.Chunk))
+		}
+		chunk := chunkBuf[:len(entry.Chunk)]
 		copy(chunk, entry.Chunk)
 
-		var newString []byte
+		newString = newString[:0]
 		rowStrings := dataMap[int(rowIndex)]
-		for _, dataset := range exh.Datasets {
-			if dataset.Type != 0 {
-				continue
+		for _, sc := range strCols {
+			jaBytes := entry.GetString(sc.offset)
+			if sc.offset+4 > len(chunk) {
+				return nil, 0, fmt.Errorf("表 %s 行 %d 字符串列偏移越界: offset=%d chunkLen=%d", tableName, rowIndex, sc.offset, len(chunk))
 			}
-			jaBytes := entry.GetString(int(dataset.Offset))
-			if int(dataset.Offset)+4 > len(chunk) {
-				return nil, 0, fmt.Errorf("表 %s 行 %d 字符串列偏移越界: offset=%d chunkLen=%d", tableName, rowIndex, dataset.Offset, len(chunk))
-			}
-			binary.BigEndian.PutUint32(chunk[dataset.Offset:], uint32(len(newString)))
+			binary.BigEndian.PutUint32(chunk[sc.offset:], uint32(len(newString)))
 
 			replaced := false
-			if rowStrings != nil {
-				if col, ok := offsetMap[int(dataset.Offset)]; ok && col >= 0 && col < len(rowStrings) {
-					readString := rowStrings[col]
-					ctx := &pipeline.CellContext{
+			if rowStrings != nil && sc.hasCol && sc.col < len(rowStrings) {
+				target := rowStrings[sc.col]
+				if hasRules {
+					ctx = pipeline.CellContext{
 						TableName: tableName,
 						RowKey:    int(rowIndex),
-						ColIndex:  col,
-						ColOffset: int(dataset.Offset),
+						ColIndex:  sc.col,
+						ColOffset: sc.offset,
 						SourceStr: string(jaBytes),
-						TargetStr: readString,
+						TargetStr: target,
 					}
-					target := rules.Apply(ctx)
-					if target != "" {
-						encoded, err := text.ParseTargetString(target)
-						if err != nil {
-							return nil, 0, fmt.Errorf("表 %s 行 %d 列 %d 编码文本失败: %w", tableName, rowIndex, col, err)
-						}
-						if err := text.ValidateSeString(encoded); err != nil {
-							return nil, 0, fmt.Errorf("表 %s 行 %d 列 %d 控制码校验失败: %w", tableName, rowIndex, col, err)
-						}
-						newString = append(newString, encoded...)
-						replaced = true
+					target = rules.Apply(&ctx)
+				}
+				if target != "" {
+					encoded, err := text.ParseTargetString(target)
+					if err != nil {
+						return nil, 0, fmt.Errorf("表 %s 行 %d 列 %d 编码文本失败: %w", tableName, rowIndex, sc.col, err)
 					}
+					if err := text.ValidateSeString(encoded); err != nil {
+						return nil, 0, fmt.Errorf("表 %s 行 %d 列 %d 控制码校验失败: %w", tableName, rowIndex, sc.col, err)
+					}
+					newString = append(newString, encoded...)
+					replaced = true
 				}
 			}
 			if !replaced {
@@ -332,14 +492,14 @@ func buildEntries(exh *exd.EXHF, file *exd.File, tableName string,
 			newString = append(newString, 0)
 		}
 
-		body := make([]byte, 0, len(chunk)+len(newString)+4)
-		body = append(body, chunk...)
-		body = append(body, newString...)
-		paddingSize := 4 - len(body)%4
+		bodyLen := len(chunk) + len(newString)
+		paddingSize := 4 - bodyLen%4
 		if paddingSize == 0 {
 			paddingSize = 4
 		}
-		body = append(body, make([]byte, paddingSize)...)
+		body := make([]byte, bodyLen+paddingSize)
+		copy(body, chunk)
+		copy(body[len(chunk):], newString)
 		out[rowIndex] = body
 		processed++
 	}
@@ -456,19 +616,26 @@ func ReplaceFontWithUndo(ctx context.Context, indexPath, fontDir string, progres
 		datLength += int64(len(pad))
 		stats.AppendedBytes += int64(len(pad))
 	}
+	if _, err := datFile.Seek(datLength, io.SeekStart); err != nil {
+		return stats, fmt.Errorf("定位字体 dat0 (%s) 写入起点失败: %w", dat0Path, err)
+	}
+	datWriter := bufio.NewWriterSize(datFile, 4<<20)
 
 	pending := make([]pendingOffset, 0, len(fonts))
 	for i, name := range fonts {
 		if ctx != nil && ctx.Err() != nil {
+			_ = datWriter.Flush()
 			return stats, ctx.Err()
 		}
 		progress(i+1, len(fonts), name)
 		entry := folder.Files[sqpack.ComputeCRCString(name)]
 		if entry == nil {
+			_ = datWriter.Flush()
 			return stats, fmt.Errorf("index 中不存在字体文件: %s", name)
 		}
 		data, err := os.ReadFile(filepath.Join(fontDir, name))
 		if err != nil {
+			_ = datWriter.Flush()
 			return stats, fmt.Errorf("读取字体失败 %s: %w", name, err)
 		}
 		var block []byte
@@ -478,19 +645,25 @@ func ReplaceFontWithUndo(ctx context.Context, indexPath, fontDir string, progres
 			block, err = sqpack.BuildBinaryBlock(data)
 		}
 		if err != nil {
+			_ = datWriter.Flush()
 			return stats, fmt.Errorf("构建字体块失败 %s: %w", name, err)
 		}
 		if datLength+int64(len(block)) > maxDatFileSize {
+			_ = datWriter.Flush()
 			return stats, fmt.Errorf("字体 dat0 (%s) 追加后将超过 2GB 上限 (%d 字节)，请先还原原版客户端后重新汉化", dat0Path, datLength+int64(len(block)))
 		}
 		undo.MarkDatWritten()
-		if _, err := datFile.WriteAt(block, datLength); err != nil {
+		if _, err := datWriter.Write(block); err != nil {
+			_ = datWriter.Flush()
 			return stats, fmt.Errorf("写入字体 dat0 (%s, %s, off=%d) 失败: %w", dat0Path, name, datLength, err)
 		}
 		pending = append(pending, pendingOffset{entry: entry, offset: datLength / 8})
 		datLength += int64(len(block))
 		stats.AppendedBytes += int64(len(block))
 		stats.Files++
+	}
+	if err := datWriter.Flush(); err != nil {
+		return stats, fmt.Errorf("刷新字体 dat0 (%s) 写入缓冲失败: %w", dat0Path, err)
 	}
 	if err := commitIndexOffsets(datFile, indexFile, pending, undo); err != nil {
 		return stats, err
@@ -516,11 +689,33 @@ func commitIndexOffsets(datFile, indexFile *os.File, pending []pendingOffset, un
 	if err := datFile.Sync(); err != nil {
 		return fmt.Errorf("同步 dat0 (%s) 失败: %w", datFile.Name(), err)
 	}
+	st, err := indexFile.Stat()
+	if err != nil {
+		return fmt.Errorf("获取 index (%s) 大小失败: %w", indexFile.Name(), err)
+	}
+	buf := make([]byte, st.Size())
+	if _, err := indexFile.ReadAt(buf, 0); err != nil {
+		return fmt.Errorf("读取 index (%s) 失败: %w", indexFile.Name(), err)
+	}
 	for _, p := range pending {
-		undo.Record(p.entry)
-		if err := sqpack.WriteDataOffset(indexFile, p.entry, p.offset); err != nil {
-			return fmt.Errorf("回写索引偏移 (%s, pt=%d) 失败: %w", indexFile.Name(), p.entry.Pt, err)
+		if p.entry == nil {
+			return fmt.Errorf("回写索引偏移 (%s) 失败: 索引条目为空", indexFile.Name())
 		}
+		if p.offset < 0 || p.offset > 0xFFFFFFFF {
+			return fmt.Errorf("回写索引偏移 (%s, pt=%d) 失败: 索引偏移超出 uint32 范围: %d", indexFile.Name(), p.entry.Pt, p.offset)
+		}
+		offsetPos := p.entry.Pt + 8
+		if p.entry.IsIndex2 {
+			offsetPos = p.entry.Pt + 4
+		}
+		if offsetPos < 0 || offsetPos+4 > int64(len(buf)) {
+			return fmt.Errorf("回写索引偏移 (%s, pt=%d) 失败: 写入位置越界", indexFile.Name(), p.entry.Pt)
+		}
+		undo.Record(p.entry)
+		binary.LittleEndian.PutUint32(buf[offsetPos:], uint32(p.offset))
+	}
+	if _, err := indexFile.WriteAt(buf, 0); err != nil {
+		return fmt.Errorf("批量回写 index (%s) 失败: %w", indexFile.Name(), err)
 	}
 	if err := indexFile.Sync(); err != nil {
 		return fmt.Errorf("同步 index (%s) 失败: %w", indexFile.Name(), err)
@@ -571,11 +766,15 @@ func (c *datCache) Close() {
 const maxDatFileSize int64 = 0x7FFFFFFF
 
 func safeJoinUnder(baseDir, rel string) (string, bool) {
-	if filepath.IsAbs(rel) {
-		return "", false
-	}
 	absBase, err := filepath.Abs(baseDir)
 	if err != nil {
+		return "", false
+	}
+	return safeJoinUnderAbs(absBase, rel)
+}
+
+func safeJoinUnderAbs(absBase, rel string) (string, bool) {
+	if filepath.IsAbs(rel) {
 		return "", false
 	}
 	full := filepath.Join(absBase, rel)

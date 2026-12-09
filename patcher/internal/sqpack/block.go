@@ -5,7 +5,10 @@ import (
 	"compress/flate"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
+	"runtime"
+	"sync"
 )
 
 const (
@@ -17,13 +20,23 @@ const (
 	typeTextureBlock   = 4
 )
 
-// CompressBlock 使用 Raw Deflate（无 zlib 头 / 无 Adler32）压缩，等价于旧版 jzlib level 9 raw deflate。
+var flateWriterPool = sync.Pool{
+	New: func() any {
+		w, err := flate.NewWriter(io.Discard, flate.BestSpeed)
+		if err != nil {
+			panic(err)
+		}
+		return w
+	},
+}
+
+// CompressBlock 使用 Raw Deflate（无 zlib 头 / 无 Adler32）压缩。
+// 使用 BestSpeed 与池化 Writer 在保证标准 RFC 1951 兼容性的前提下大幅提升吞吐。
 func CompressBlock(data []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	w, err := flate.NewWriter(&buf, flate.BestCompression)
-	if err != nil {
-		return nil, err
-	}
+	buf := bytes.NewBuffer(make([]byte, 0, len(data)/2+64))
+	w := flateWriterPool.Get().(*flate.Writer)
+	defer flateWriterPool.Put(w)
+	w.Reset(buf)
 	if _, err := w.Write(data); err != nil {
 		_ = w.Close()
 		return nil, err
@@ -149,8 +162,9 @@ func BuildTexBlock(data []byte) ([]byte, error) {
 	binary.LittleEndian.PutUint32(header[16:], 0)
 	binary.LittleEndian.PutUint32(header[20:], uint32(mipCount))
 
-	bodies := make([][]byte, 0, partCount*mipCount)
+	bodies := make([][]byte, partCount*mipCount)
 	cursor := len(texHeader)
+	totalDataOffset := 0
 	for o := 0; o < mipCount; o++ {
 		entryPos := 24 + o*20
 		binary.LittleEndian.PutUint32(header[entryPos:], uint32(mipOffsetIndex))
@@ -160,34 +174,29 @@ func BuildTexBlock(data []byte) ([]byte, error) {
 		binary.LittleEndian.PutUint32(header[entryPos+12:], 0)
 		binary.LittleEndian.PutUint32(header[entryPos+16:], uint32(partCount))
 
-		dataOffset := 0
-		sizeTablePos := 24 + mipCount*20 + o*partCount*2
-		for k := 1; k <= partCount; k++ {
-			var part []byte
-			if k == partCount {
-				part = data[cursor:]
+		parts := make([][]byte, partCount)
+		for k := 0; k < partCount; k++ {
+			if k == partCount-1 {
+				parts[k] = data[cursor:]
 			} else {
 				end := cursor + blockPartSize
 				if end > len(data) {
 					end = len(data)
 				}
-				part = data[cursor:end]
+				parts[k] = data[cursor:end]
 			}
-			cursor += len(part)
-			compr, err := CompressBlock(part)
-			if err != nil {
-				return nil, err
-			}
-			paddingSize := blockAlignSize - (len(compr)+16)%blockAlignSize
-			blockLen := len(compr) + 16 + paddingSize
-			body := make([]byte, blockLen)
-			binary.LittleEndian.PutUint32(body[0:], 16)
-			binary.LittleEndian.PutUint32(body[4:], 0)
-			binary.LittleEndian.PutUint32(body[8:], uint32(len(compr)))
-			binary.LittleEndian.PutUint32(body[12:], uint32(len(part)))
-			copy(body[16:], compr)
-			bodies = append(bodies, body)
+			cursor += len(parts[k])
+		}
 
+		mipBodies := bodies[o*partCount : (o+1)*partCount]
+		if err := compressPartsParallel(parts, mipBodies); err != nil {
+			return nil, err
+		}
+
+		dataOffset := 0
+		sizeTablePos := 24 + mipCount*20 + o*partCount*2
+		for k := 0; k < partCount; k++ {
+			blockLen := len(mipBodies[k])
 			binary.LittleEndian.PutUint16(header[sizeTablePos:], uint16(blockLen))
 			sizeTablePos += 2
 			dataOffset += blockLen
@@ -196,9 +205,10 @@ func BuildTexBlock(data []byte) ([]byte, error) {
 		binary.LittleEndian.PutUint32(header[12:], uint32(dataOffset/blockAlignSize))
 		binary.LittleEndian.PutUint32(header[16:], uint32(dataOffset/blockAlignSize))
 		binary.LittleEndian.PutUint32(header[lengthPos:], uint32(dataOffset+len(texHeader)))
+		totalDataOffset += dataOffset
 	}
 
-	out := make([]byte, 0, dataHeaderLength+len(texHeader))
+	out := make([]byte, 0, dataHeaderLength+len(texHeader)+totalDataOffset+blockAlignSize)
 	out = append(out, header...)
 	out = append(out, texHeader...)
 	for _, body := range bodies {
@@ -207,4 +217,68 @@ func BuildTexBlock(data []byte) ([]byte, error) {
 	paddingSize := blockAlignSize - len(out)%blockAlignSize
 	out = append(out, make([]byte, paddingSize)...)
 	return out, nil
+}
+
+func buildCompressedPart(part []byte) ([]byte, error) {
+	compr, err := CompressBlock(part)
+	if err != nil {
+		return nil, err
+	}
+	paddingSize := blockAlignSize - (len(compr)+16)%blockAlignSize
+	blockLen := len(compr) + 16 + paddingSize
+	body := make([]byte, blockLen)
+	binary.LittleEndian.PutUint32(body[0:], 16)
+	binary.LittleEndian.PutUint32(body[4:], 0)
+	binary.LittleEndian.PutUint32(body[8:], uint32(len(compr)))
+	binary.LittleEndian.PutUint32(body[12:], uint32(len(part)))
+	copy(body[16:], compr)
+	return body, nil
+}
+
+func compressPartsParallel(parts [][]byte, dst [][]byte) error {
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 2 || len(parts) < 8 {
+		for i, part := range parts {
+			body, err := buildCompressedPart(part)
+			if err != nil {
+				return err
+			}
+			dst[i] = body
+		}
+		return nil
+	}
+	if workers > len(parts) {
+		workers = len(parts)
+	}
+
+	var (
+		wg       sync.WaitGroup
+		firstErr error
+		errOnce  sync.Once
+	)
+	chunk := (len(parts) + workers - 1) / workers
+	for w := 0; w < workers; w++ {
+		start := w * chunk
+		if start >= len(parts) {
+			break
+		}
+		end := start + chunk
+		if end > len(parts) {
+			end = len(parts)
+		}
+		wg.Add(1)
+		go func(s, e int) {
+			defer wg.Done()
+			for i := s; i < e; i++ {
+				body, err := buildCompressedPart(parts[i])
+				if err != nil {
+					errOnce.Do(func() { firstErr = err })
+					return
+				}
+				dst[i] = body
+			}
+		}(start, end)
+	}
+	wg.Wait()
+	return firstErr
 }
