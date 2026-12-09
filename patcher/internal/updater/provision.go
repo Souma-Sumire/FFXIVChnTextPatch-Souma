@@ -24,7 +24,11 @@ type ResourceStatus struct {
 	CSVCount        int    `json:"csvCount,omitempty"`
 	RulesUpdated    bool   `json:"rulesUpdated,omitempty"`
 	TablesUpdated   bool   `json:"tablesUpdated,omitempty"`
-	GeneratedAt     string `json:"generatedAt,omitempty"`
+	FontUpdated     bool   `json:"fontUpdated,omitempty"`
+	// FontError 记录字体包准备失败的原因。字体包与词条一同提前准备，
+	// 但失败不阻断纯文本汉化，所以错误放在状态里而不是整体返回错误。
+	FontError   string `json:"fontError,omitempty"`
+	GeneratedAt string `json:"generatedAt,omitempty"`
 }
 
 // ProgressFunc 接收资源下载进度。
@@ -66,10 +70,29 @@ func throttleProgress(p ProgressFunc) ProgressFunc {
 	}
 }
 
+// ProvisionOption 调整本次同步需要哪些模块。
+type ProvisionOption func(*provisionPlan)
+
+type provisionPlan struct {
+	withFont bool
+}
+
+// SkipFontPack 表示这次运行根本用不到内置字体包（没勾选替换字体，或字体来源是自定义方案），
+// 跳过字体下载与校验。默认会准备字体包，保证开始汉化时不再联网等待。
+func SkipFontPack() ProvisionOption {
+	return func(p *provisionPlan) { p.withFont = false }
+}
+
 // Provision 保证 resourceDir 拥有与云端清单一致的最新资源。
-// 各模块（CSV、字体、规则、表格）独立比对哈希与更新，互不捆绑。
-func (u *Updater) Provision(ctx context.Context, resourceDir string, progress ProgressFunc) (ResourceStatus, error) {
+// 词条、字体、规则、表清单各自判断是否过期、各自修复，互不牵连：
+// 词条几乎每周都更新而字体很少变，一次词条更新不该顺带把字体重新校验一遍，
+// 字体缺文件也不该让词条重下。
+func (u *Updater) Provision(ctx context.Context, resourceDir string, progress ProgressFunc, opts ...ProvisionOption) (ResourceStatus, error) {
 	var st ResourceStatus
+	plan := provisionPlan{withFont: true}
+	for _, opt := range opts {
+		opt(&plan)
+	}
 	if progress == nil {
 		progress = func(string, string, int64, int64) {}
 	}
@@ -90,26 +113,24 @@ func (u *Updater) Provision(ctx context.Context, resourceDir string, progress Pr
 	st.CSVHash = remote.RawEXD.SHA256
 	st.GeneratedAt = remote.GeneratedAt
 
-	local, _ := ReadLocalManifest(resourceDir)
-	// 快速通道：清单与上次校验一致，且本地文件的数量/大小/修改时间都没变，
-	// 直接认定内容未被改动，省掉逐文件哈希。
-	if stamp := readVerifyStamp(resourceDir); stamp != nil &&
-		local != nil && local.RawEXD.SHA256 == remote.RawEXD.SHA256 &&
-		metaModulesComplete(resourceDir, local, remote, true) && stamp.matches(resourceDir, remote) {
+	// 用空指纹参与判断：读不到 .verify.json 时各项自然判为过期，
+	// 云端清单里没有字体包时 fontMatches 也直接返回就绪。
+	var next verifyStamp
+	if stamp := readVerifyStamp(resourceDir); stamp != nil {
+		next = *stamp
+	}
+	csvFresh := next.csvMatches(resourceDir, remote)
+	// 用不到内置字体包时整项跳过：既不下载也不校验，已经在本地的那份保持原样。
+	fontFresh := !plan.withFont || next.fontMatches(resourceDir, remote)
+	rulesFresh := fileMatchesBundle(filepath.Join(resourceDir, "rules.json"), remote.Rules)
+	tablesFresh := fileMatchesBundle(filepath.Join(resourceDir, "tables.json"), remote.Tables)
+	if csvFresh && fontFresh && rulesFresh && tablesFresh {
 		progress("done", "资源已是最新", 1, 1)
 		return st, nil
 	}
-	progress("verify", "校验 CSV 快照包", 0, 0)
-	cloudCSVOK := local != nil && local.RawEXD.SHA256 == remote.RawEXD.SHA256 &&
-		zipMatches(resourceDir, "rawexd.zip", remote.RawEXD)
-	if metaModulesComplete(resourceDir, local, remote, cloudCSVOK) {
-		writeVerifyStamp(resourceDir, buildVerifyStamp(resourceDir, remote))
-		progress("done", "资源已是最新", 1, 1)
-		return st, nil
-	}
-	st.Updated = true
 
-	if !cloudCSVOK {
+	if !csvFresh {
+		progress("verify", "校验 CSV 快照包", 0, 0)
 		if !zipMatches(resourceDir, "rawexd.zip", remote.RawEXD) {
 			progress("rawexd", "下载 CSV 快照包", 0, 0)
 			if err := u.downloadZip(ctx, resourceDir, "rawexd.zip", remote.RawEXD, true, false, zipProgress{
@@ -122,46 +143,90 @@ func (u *Updater) Provision(ctx context.Context, resourceDir string, progress Pr
 			}
 			st.DownloadedFiles++
 			st.DownloadedBytes += remote.RawEXD.Size
+			st.CSVUpdated = true
+			st.CSVCount = remote.RawEXD.Count
+			st.Updated = true
 		}
-		st.CSVUpdated = true
-		st.CSVCount = remote.RawEXD.Count
+		next.CSV = captureBundleStamp(filepath.Join(resourceDir, "rawexd.zip"), remote.RawEXD.SHA256)
 	}
 
 	metas := []struct {
 		name string
 		want BundleInfo
+		done bool
+		mark func()
 	}{
-		{"rules.json", remote.Rules},
-		{"tables.json", remote.Tables},
+		{"rules.json", remote.Rules, rulesFresh, func() { st.RulesUpdated = true }},
+		{"tables.json", remote.Tables, tablesFresh, func() { st.TablesUpdated = true }},
 	}
 	for _, meta := range metas {
-		dst := filepath.Join(resourceDir, meta.name)
-		// 对本地文件重算哈希再与云端比对：本地 manifest 只是下载时的历史记录，
-		// 拿记录比记录发现不了文件本身已被改动（同尺寸篡改尤其如此）。
-		if got, err := HashFile(dst); err == nil &&
-			got.SHA256 == meta.want.SHA256 && (meta.want.Size <= 0 || got.Size == meta.want.Size) {
+		if meta.done {
 			continue
 		}
+		dst := filepath.Join(resourceDir, meta.name)
 		progress("meta", "下载 "+meta.name, 0, 0)
 		if err := u.downloadVerified(ctx, meta.name, dst, FileInfo{SHA256: meta.want.SHA256, Size: meta.want.Size}, nil); err != nil {
 			return st, err
 		}
 		st.DownloadedFiles++
 		st.DownloadedBytes += meta.want.Size
-		switch meta.name {
-		case "rules.json":
-			st.RulesUpdated = true
-		case "tables.json":
-			st.TablesUpdated = true
+		st.Updated = true
+		meta.mark()
+	}
+
+	if !fontFresh {
+		progress("verify", "校验字体包", 0, 0)
+		if bundleDirMatchesWithProgress(resourceDir, "font.zip", remote.Font, func(done, total int64) {
+			progress("verify", "校验字体包", done, total)
+		}) {
+			// 包与解压目录都可信，只是还没留下指纹：记下来，下不为例。
+			next.Font = captureFontStamp(resourceDir, remote)
+		} else {
+			// 字体包和内置词条一样在启动时准备好，避免开始汉化后才联网等待。
+			// 这里失败只记录原因：纯文本汉化不依赖字体包，不该被一次网络故障挡住。
+			downloaded, ferr := u.repairFontPack(ctx, resourceDir, remote.Font, progress)
+			if ferr != nil {
+				// 取消是用户动作，不是字体包的问题：原样返回，否则调用方会把
+				// 「已取消」当成「字体准备失败」继续往下走。
+				if ctx.Err() != nil {
+					return st, ctx.Err()
+				}
+				st.FontError = ferr.Error()
+				u.diag("字体包准备失败：%v", ferr)
+			} else {
+				st.FontUpdated = true
+				st.Updated = true
+				if downloaded {
+					st.DownloadedFiles++
+					st.DownloadedBytes += remote.Font.Size
+				}
+				next.Font = captureFontStamp(resourceDir, remote)
+			}
 		}
 	}
 
 	if err := writeManifest(resourceDir, remote); err != nil {
 		return st, err
 	}
-	writeVerifyStamp(resourceDir, buildVerifyStamp(resourceDir, remote))
-	progress("done", "资源已更新", 1, 1)
+	// 修复失败的模块保留旧记录（或空记录），下次启动只会单独重试这一项。
+	writeVerifyStamp(resourceDir, next)
+	if st.Updated {
+		progress("done", "资源已更新", 1, 1)
+	} else {
+		progress("done", "资源已是最新", 1, 1)
+	}
 	return st, nil
+}
+
+// fileMatchesBundle 判断单个元数据文件是否与云端清单一致。
+// rules.json 与 tables.json 都很小，每次重算哈希比维护指纹更省事，
+// 也能发现同尺寸的原地篡改。
+func fileMatchesBundle(path string, want BundleInfo) bool {
+	if want.SHA256 == "" {
+		return true
+	}
+	got, err := HashFile(path)
+	return err == nil && got.SHA256 == want.SHA256 && (want.Size <= 0 || got.Size == want.Size)
 }
 
 // provisionLocal 只检查工作区里的资源是否齐全，绝不联网、也不改动任何文件。
@@ -193,8 +258,8 @@ func (u *Updater) provisionLocal(resourceDir string, progress ProgressFunc) (Res
 	return st, nil
 }
 
-// EnsureFontPack 按需准备预编译字体包，只在字体来源选「内置字体包」时调用。
-// 本地已有且校验通过时直接返回，不联网。
+// EnsureFontPack 确认预编译字体包可用。启动同步已提前准备好，
+// 这里只在写入字体前再确认一次（例如同步失败或目录被删除），本地完整时不联网。
 func (u *Updater) EnsureFontPack(ctx context.Context, resourceDir string, progress ProgressFunc) error {
 	if progress == nil {
 		progress = func(string, string, int64, int64) {}
@@ -217,29 +282,55 @@ func (u *Updater) EnsureFontPack(ctx context.Context, resourceDir string, progre
 		return errors.New("云端清单里没有字体包")
 	}
 	if bundleDirMatches(resourceDir, "font.zip", remote.Font) {
+		refreshFontStamp(resourceDir, remote)
 		return nil
 	}
-	if zipMatches(resourceDir, "font.zip", remote.Font) {
+	if _, err := u.repairFontPack(ctx, resourceDir, remote.Font, progress); err != nil {
+		return err
+	}
+	refreshFontStamp(resourceDir, remote)
+	return nil
+}
+
+// refreshFontStamp 只更新字体这一项的指纹，词条记录保持原样，
+// 免得因为一次字体补齐就让下次启动重验 28MB 的词条包。
+// 没有旧记录时从空记录补写：空的词条记录本来就会被判为过期，没有副作用，
+// 但不写的话下次同步要把 37MB 字体包重新完整哈希一遍。
+func refreshFontStamp(resourceDir string, remote *Manifest) {
+	var stamp verifyStamp
+	if old := readVerifyStamp(resourceDir); old != nil {
+		stamp = *old
+	}
+	stamp.Font = captureFontStamp(resourceDir, remote)
+	writeVerifyStamp(resourceDir, stamp)
+}
+
+// repairFontPack 在字体包已被确认不完整后重新解压或下载，返回值表示是否真的下载了包。
+func (u *Updater) repairFontPack(ctx context.Context, resourceDir string, want BundleInfo, progress ProgressFunc) (bool, error) {
+	if want.SHA256 == "" {
+		return false, nil
+	}
+	if zipMatches(resourceDir, "font.zip", want) {
 		// 包本身可信，只是解压目录缺失或被改动：重新解压即可。
 		progress("font", "解压字体包", 0, 0)
 		if err := ExtractZipWithProgress(filepath.Join(resourceDir, "font.zip"), resourceDir, func(done, total int64) {
 			progress("font", "解压字体包", done, total)
 		}); err != nil {
-			return fmt.Errorf("解压 font.zip 失败: %w", err)
+			return false, fmt.Errorf("解压 font.zip 失败: %w", err)
 		}
-		return nil
+		return false, nil
 	}
 	progress("font", "下载字体包", 0, 0)
-	if err := u.downloadZip(ctx, resourceDir, "font.zip", remote.Font, true, true, zipProgress{
+	if err := u.downloadZip(ctx, resourceDir, "font.zip", want, true, true, zipProgress{
 		stage:   "font",
 		dl:      "下载字体包",
 		verify:  "校验字体包",
 		extract: "解压字体包",
 		emit:    progress,
 	}); err != nil {
-		return err
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
 // SyncTableDoc 只同步 tables.json，用于首次运行或表清单缺失时，
@@ -491,44 +582,6 @@ func (u *Updater) fetchToFile(ctx context.Context, client *http.Client, url, dst
 func dirExists(path string) bool {
 	st, err := os.Stat(path)
 	return err == nil && st.IsDir()
-}
-
-func metaModulesComplete(resourceDir string, local, remote *Manifest, csvOK bool) bool {
-	if local == nil || remote == nil || !csvOK {
-		return false
-	}
-	for _, name := range []string{"manifest.json", "rules.json", "tables.json"} {
-		if _, err := os.Stat(filepath.Join(resourceDir, name)); err != nil {
-			return false
-		}
-	}
-	if local.Rules.SHA256 != remote.Rules.SHA256 {
-		return false
-	}
-	if local.Tables.SHA256 != remote.Tables.SHA256 {
-		return false
-	}
-	if len(remote.Rules.SHA256) == 64 {
-		if got, err := HashFile(filepath.Join(resourceDir, "rules.json")); err != nil || got.SHA256 != remote.Rules.SHA256 {
-			return false
-		}
-	}
-	if len(remote.Tables.SHA256) == 64 {
-		if got, err := HashFile(filepath.Join(resourceDir, "tables.json")); err != nil || got.SHA256 != remote.Tables.SHA256 {
-			return false
-		}
-	}
-	return true
-}
-
-// modulesComplete 判断 CSV 快照、规则与表清单是否都与云端一致。
-func modulesComplete(resourceDir string, local, remote *Manifest) bool {
-	if local == nil || remote == nil {
-		return false
-	}
-	csvOK := local.RawEXD.SHA256 == remote.RawEXD.SHA256 &&
-		zipMatches(resourceDir, "rawexd.zip", remote.RawEXD)
-	return metaModulesComplete(resourceDir, local, remote, csvOK)
 }
 
 // ReadLocalManifest 读取本地资源目录中的 manifest.json。

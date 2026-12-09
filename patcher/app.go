@@ -521,13 +521,6 @@ type RestoreResponse struct {
 	Cancelled bool     `json:"cancelled"`
 }
 
-// SyncSummary 是云端同步结果。
-type SyncSummary struct {
-	UpToDate bool `json:"upToDate"`
-	Changed  int  `json:"changed"`
-	Full     bool `json:"full"`
-}
-
 func executableDir() string {
 	exe, err := os.Executable()
 	if err != nil {
@@ -767,7 +760,7 @@ func loadRules(resourceDir string) ([]pipeline.Rule, error) {
 		return rules, fmt.Errorf("规则数据 rules.json 无效（%v）", err)
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		// 资源尚未同步时由首次汉化或手动同步处理，此处不重复提示；
+		// 资源尚未同步时由启动同步或首次汉化前重试处理，此处不重复提示；
 		// 已存在词条资源却缺规则文件，说明资源同步不完整。
 		if hasBuiltinCSV(resourceDir) {
 			return pipeline.DataLessRules(), errors.New("规则数据 rules.json 缺失，相关选项不可用")
@@ -952,15 +945,20 @@ func (a *App) lockResource(ctx context.Context) (func(), error) {
 }
 
 // ensureBuiltinResource 拉取云端清单并校验内置资源，缺失或过期时下载修复。
-// 内部自行占用资源锁。
-func (a *App) ensureBuiltinResource(ctx context.Context, resourceDir string) error {
+// withFont 为 false 时跳过字体包：没勾选替换字体、或字体来源是自定义方案时，
+// 内置字体包这次根本用不到。内部自行占用资源锁。
+func (a *App) ensureBuiltinResource(ctx context.Context, resourceDir string, withFont bool) error {
 	unlock, err := a.lockResource(ctx)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
-	status, err := a.updater.Provision(ctx, resourceDir, a.emitResourceProgress)
+	var opts []updater.ProvisionOption
+	if !withFont {
+		opts = append(opts, updater.SkipFontPack())
+	}
+	status, err := a.updater.Provision(ctx, resourceDir, a.emitResourceProgress, opts...)
 	// 失败也算检查过：否则每次开始汉化都要为同一次网络故障等超时。
 	a.resourceSyncedAt.Store(time.Now().UnixNano())
 	if err != nil {
@@ -970,30 +968,39 @@ func (a *App) ensureBuiltinResource(ctx context.Context, resourceDir string) err
 		}
 		return fmt.Errorf("同步内置资源失败：%w", err)
 	}
+	if status.FontError != "" {
+		a.emitDiag("内置字体包准备失败：%s", status.FontError)
+		a.emitWarn(logTagFont, "内置字体包准备失败，开始汉化时会先补齐字体")
+	}
 	if status.Updated && status.DownloadedFiles > 0 {
 		a.emitDiag("资源同步：已更新 %d 文件 (%dB) | csv=%s | 清单=%s",
 			status.DownloadedFiles, status.DownloadedBytes, shortHash(status.CSVHash), status.GeneratedAt)
-		updates := make([]string, 0, 3)
+		// 词条与字体分开提示：同一次同步里两项各自判断、各自下载，
+		// 合在一行会让人分不清到底是词条重下还是字体补上。
+		csvParts := make([]string, 0, 3)
 		if status.CSVUpdated {
 			if status.CSVCount > 0 {
-				updates = append(updates, fmt.Sprintf("内置词条（%d 个文件）", status.CSVCount))
+				csvParts = append(csvParts, fmt.Sprintf("内置词条（%d 个文件）", status.CSVCount))
 			} else {
-				updates = append(updates, "内置词条")
+				csvParts = append(csvParts, "内置词条")
 			}
 		}
 		if status.RulesUpdated {
-			updates = append(updates, "规则")
+			csvParts = append(csvParts, "规则")
 		}
 		if status.TablesUpdated {
-			updates = append(updates, "表清单")
+			csvParts = append(csvParts, "表清单")
 		}
-		if len(updates) == 0 {
-			updates = append(updates, "内置资源")
+		if len(csvParts) > 0 {
+			a.emitOK(logTagCSV, "已更新%s", strings.Join(csvParts, "、"))
 		}
-		a.emitOK(logTagCSV, "已更新%s", strings.Join(updates, "、"))
+		if status.FontUpdated {
+			a.emitOK(logTagFont, "已下载内置字体包")
+		}
 	} else if status.Updated {
-		a.emitDiag("资源同步：已校验补齐本地资源 | csv=%s", shortHash(status.CSVHash))
-		a.emitOK(logTagCSV, "已补齐缺失的内置词条")
+		// 只有字体包重新解压会走到这里：其它模块必须先下载才会置 Updated。
+		a.emitDiag("资源同步：已重新解压字体包 | csv=%s", shortHash(status.CSVHash))
+		a.emitOK(logTagFont, "已补齐缺失的字体包")
 	} else if a.updater.LocalOnly {
 		a.emitDiag("资源同步：使用工作区本地资源")
 	} else {
@@ -1004,7 +1011,7 @@ func (a *App) ensureBuiltinResource(ctx context.Context, resourceDir string) err
 }
 
 // resourceIncomplete 判断本次请求是否缺少必须的内置资源文件。
-// 表清单由 ensureTableDoc 单独补齐，不触发整包同步。字体由 fontengine 动态管理。
+// 表清单由 ensureTableDoc 单独补齐，不触发整包同步；字体包随整包同步一起准备。
 func resourceIncomplete(resourceDir string, custom bool) bool {
 	if custom {
 		return false
@@ -1084,7 +1091,8 @@ func tablesDocUsable(resourceDir string) bool {
 }
 
 // SyncBuiltinResource 由界面显式触发一次内置资源同步，用于首次运行或资源缺失。
-func (a *App) SyncBuiltinResource() error {
+// withFont 由界面按当前选择传入：没勾选替换字体、或字体来源是自定义方案时不必下载字体包。
+func (a *App) SyncBuiltinResource(withFont bool) error {
 	if err := a.beginBusy(); err != nil {
 		return err
 	}
@@ -1093,7 +1101,7 @@ func (a *App) SyncBuiltinResource() error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := a.ensureBuiltinResource(ctx, a.resourceDir()); err != nil {
+	if err := a.ensureBuiltinResource(ctx, a.resourceDir(), withFont); err != nil {
 		a.emitDiag("内置词条同步失败：%v", err)
 		return err
 	}
@@ -2096,11 +2104,12 @@ func (a *App) syncFontEngineDirs(_ context.Context, resourceDir, primaryGameDir 
 }
 
 // checkFontSource 在写入任何客户端文件之前确认本次字体来源可用。
-// 选了「自定义方案」就必须能拿到编译组件：拿不到直接报错中止，
-// 不再等文本汉化跑完再悄悄换成内置字体包。
+// 两种来源都必须先就绪再动客户端文件：文本要写几十秒，写完才发现字体拿不到，
+// 就只能整体撤回本次写入，白忙一遍。
+// 「自定义方案」拿不到编译组件或已编译贴图时直接报错，不悄悄回退成内置字体包。
 func (a *App) checkFontSource(ctx context.Context, resourceDir, gameDir string) error {
 	if a.fontSourceMode(resourceDir) != "compile" {
-		return nil
+		return a.ensureFontPackReady(ctx, resourceDir)
 	}
 	if goruntime.GOOS != "windows" {
 		return errors.New("自定义方案需在 Windows 上编译字体，当前系统不支持，请改用「内置字体包」")
@@ -2114,6 +2123,41 @@ func (a *App) checkFontSource(ctx context.Context, resourceDir, gameDir string) 
 		return err
 	}
 	return nil
+}
+
+// ensureFontPackReady 确认内置字体包已落盘且与 font.zip 一致，缺了或坏了就联网补齐，
+// 补不到就中止。启动同步失败、同步更新字体包解压到一半失败，都靠这道关拦住。
+func (a *App) ensureFontPackReady(ctx context.Context, resourceDir string) error {
+	if a.fontPackIntact(resourceDir) {
+		return nil
+	}
+	// 补齐会写入 resource/font 与指纹文件，与资源同步互斥。
+	unlock, err := a.lockResource(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if a.fontPackIntact(resourceDir) {
+		return nil
+	}
+	a.emitInfo(logTagFont, "内置字体包缺失，正在补齐…")
+	if err := a.updater.EnsureFontPack(ctx, resourceDir, a.emitResourceProgress); err != nil {
+		return fmt.Errorf("内置字体包未准备好：%w", err)
+	}
+	return nil
+}
+
+// fontPackIntact 判断 resource/font 与 font.zip 是否逐文件一致。
+// 只看目录里有没有 .tex 不够：解压中途失败会留下部分新文件，写进客户端就是乱码。
+// 本地开发构建没有 font.zip 可对账，只能看目录里有没有贴图。
+func (a *App) fontPackIntact(resourceDir string) bool {
+	if !hasFontTexture(filepath.Join(resourceDir, "font")) {
+		return false
+	}
+	if a.updater.LocalOnly {
+		return true
+	}
+	return updater.DirMatchesZip(resourceDir, "font.zip") == nil
 }
 
 // fontSourceMode 返回界面选择的字体来源：compile（自定义方案）或 package（内置字体包）。
@@ -2139,8 +2183,8 @@ func hasFontTexture(dir string) bool {
 	return false
 }
 
-// localFontPackage 判断本地是否已有可用的预编译字体包（resource/font 下有 .tex）。
-// 有就直接用，不再走云端校验，避免把离线生成的字体覆盖掉。
+// localFontPackage 判断本地是否已有预编译字体包目录（resource/font 下有 .tex）。
+// 只回答「目录看起来像字体包」，供诊断信息展示；写入前的可用性判断见 fontPackIntact。
 func localFontPackage(resourceDir string) (string, bool) {
 	dir := filepath.Join(resourceDir, "font")
 	if !hasFontTexture(dir) {
@@ -2277,19 +2321,6 @@ func (a *App) StartPatch(req PatchRequest) (resp PatchResponse, err error) {
 	resourceDir := a.resourceDir()
 	regionKey := normalizeRegionCode(string(lang))
 
-	// 字体来源先定下来：选了自定义方案却拿不到编译组件时，在写入任何文件之前就报错，
-	// 而不是等文本汉化跑完再回退成内置字体包。
-	if req.ReplaceFont {
-		if err := a.checkFontSource(patchCtx, resourceDir, req.GameDir); err != nil {
-			if errors.Is(err, context.Canceled) {
-				a.emitInfo(logTagPatch, "已取消汉化")
-				resp.Cancelled = true
-				return resp, nil
-			}
-			return resp, err
-		}
-	}
-
 	// 表清单缺失时先补一份；补不到就无法列出可汉化的表，直接中止。
 	if err := a.ensureTableDoc(patchCtx, resourceDir); err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -2300,11 +2331,14 @@ func (a *App) StartPatch(req PatchRequest) (resp PatchResponse, err error) {
 		return resp, fmt.Errorf("%w%s", err, a.syncFailureHint())
 	}
 	customSelected := a.csvSelectedDir(resourceDir, regionKey) != ""
+	// 字体包只在这次真的会用到时才准备：自定义方案用的是现场编译的贴图，
+	// 没勾选替换字体时也不会写入字体。
+	needFontPack := req.ReplaceFont && a.fontSourceMode(resourceDir) == "package"
 	// 程序可能长期不退出，只在启动时同步会让词条一直停在旧版本：
 	// 距上次检查满 30 分钟就先确认一次云端更新。自定义目录不联网。
 	if !customSelected && a.builtinSynced.Load() && a.resourceSyncStale() {
 		a.emitDiag("距上次检查词条已满 30 分钟，刷新内置资源")
-		if err := a.ensureBuiltinResource(patchCtx, resourceDir); err != nil {
+		if err := a.ensureBuiltinResource(patchCtx, resourceDir, needFontPack); err != nil {
 			if errors.Is(err, context.Canceled) {
 				a.emitInfo(logTagPatch, "已取消汉化")
 				resp.Cancelled = true
@@ -2322,13 +2356,26 @@ func (a *App) StartPatch(req PatchRequest) (resp PatchResponse, err error) {
 		a.emitDiag("启动时资源未同步完成，汉化前重试")
 	}
 	if needSync {
-		if err := a.ensureBuiltinResource(patchCtx, resourceDir); err != nil {
+		if err := a.ensureBuiltinResource(patchCtx, resourceDir, needFontPack); err != nil {
 			if errors.Is(err, context.Canceled) {
 				a.emitInfo(logTagPatch, "已取消汉化")
 				resp.Cancelled = true
 				return resp, nil
 			}
 			return resp, fmt.Errorf("内置词条未同步，已中止%s：%w", a.syncFailureHint(), err)
+		}
+	}
+	// 字体来源放在资源同步之后确认：同步更新字体包时会先替换 font.zip 再逐文件覆盖解压，
+	// 解压到一半失败只记 FontError 并照常返回成功。写在同步前面就会让这套新旧混杂的
+	// 字体目录通过检查、被写进客户端。这里作为写入前的最后一道关，失败即中止。
+	if req.ReplaceFont {
+		if err := a.checkFontSource(patchCtx, resourceDir, req.GameDir); err != nil {
+			if errors.Is(err, context.Canceled) {
+				a.emitInfo(logTagPatch, "已取消汉化")
+				resp.Cancelled = true
+				return resp, nil
+			}
+			return resp, err
 		}
 	}
 
@@ -2517,16 +2564,8 @@ func (a *App) StartPatch(req PatchRequest) (resp PatchResponse, err error) {
 			}
 			fontDir = fontBuildDir(resourceDir)
 		} else {
-			// 内置字体包：本地已有 resource/font 就直接用，不联网、不覆盖。
-			if dir, ok := localFontPackage(resourceDir); ok {
-				fontDir = dir
-			} else {
-				a.emitInfo(logTagFont, "正在下载内置字体包…")
-				if err := a.updater.EnsureFontPack(ctx, resourceDir, a.emitResourceProgress); err != nil {
-					return fmt.Errorf("获取字体包失败：%w", err)
-				}
-				fontDir = filepath.Join(resourceDir, "font")
-			}
+			// 内置字体包：开始汉化前 ensureFontPackReady 已逐文件核对过，这里直接用。
+			fontDir = filepath.Join(resourceDir, "font")
 		}
 
 		fontCount, fontSide := fontTextureStats(fontDir)
@@ -2813,50 +2852,6 @@ func (a *App) RestoreOriginal(gameDir, language string, restoreText, restoreFont
 		a.emitOK(logTagRestore, "已还原官方原版（%s，耗时 %s）", scope, formatElapsed(time.Since(started)))
 	}
 	return resp, nil
-}
-
-// SyncResources 从云端同步 CSV 汉化数据。
-func (a *App) SyncResources() (SyncSummary, error) {
-	var summary SyncSummary
-	if a.updater.LocalOnly {
-		return summary, errors.New("本地开发构建不访问云端资源，请直接修改工作区 resource/")
-	}
-	if err := a.beginBusy(); err != nil {
-		return summary, err
-	}
-	defer a.endBusy()
-
-	resourceDir := a.resourceDir()
-	ctx := a.baseContext()
-	a.emitDiag("=== 开始手动同步资源 ===")
-	unlock, lockErr := a.lockResource(ctx)
-	if lockErr != nil {
-		return summary, lockErr
-	}
-	defer unlock()
-	// 复用共享的 updater 实例：节点连通性记忆（直连是否够快、哪个镜像最快）
-	// 在手动同步与汉化前检查之间共享，避免重新探测一遍。
-	u := a.updater
-	status, err := u.Provision(ctx, resourceDir, func(stage, detail string, done, total int64) {
-		if a.shouldThrottleProgress("sync:"+stage, detail, done, total) {
-			return
-		}
-		a.emitEvent("sync-progress", ProgressEvent{
-			Stage: stage, Detail: detail, Done: done, Total: total,
-		})
-	})
-	if err != nil {
-		a.emitDiag("手动同步资源失败：%v", err)
-		return summary, err
-	}
-	a.emitDiag("手动同步资源完成：更新=%t | 下载文件=%d | csv=%s", status.Updated, status.DownloadedFiles, shortHash(status.CSVHash))
-	// 手动同步成功同样标记「已同步」，否则下次汉化前还会再联网确认一次。
-	a.resourceSyncedAt.Store(time.Now().UnixNano())
-	a.builtinSynced.Store(true)
-	summary.UpToDate = !status.Updated
-	summary.Changed = status.DownloadedFiles
-	summary.Full = status.Updated
-	return summary, nil
 }
 
 // OpenLink 使用系统浏览器打开链接。

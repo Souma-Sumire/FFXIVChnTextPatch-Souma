@@ -383,7 +383,7 @@ interface GoApp {
   GetBootstrap(): Promise<BootstrapInfo>;
   GetRules(): Promise<RuleMeta[]>;
   SaveConfig(config: AppConfig): Promise<void>;
-  SyncBuiltinResource(): Promise<void>;
+  SyncBuiltinResource(withFont: boolean): Promise<void>;
   EnsureTableDoc(): Promise<boolean>;
   GetCSVContext(language: string): Promise<CSVContext>;
   SetCSVSelection(language: string, path: string): Promise<CSVContext>;
@@ -1874,7 +1874,7 @@ async function syncBuiltinOnStart(): Promise<void> {
   }
   if (bootstrap?.devMode) {
     try {
-      await call("SyncBuiltinResource");
+      await call("SyncBuiltinResource", wantFontPack());
       await reloadRules();
     } catch (err) {
       log(`本地内置词条不可用：${describeError(err)}`, "warn", "词条");
@@ -2976,7 +2976,7 @@ async function removeCSV(path: string, label: string, deleteFiles: boolean): Pro
   }
 }
 
-// setResourceSyncing 标记内置词条同步中；期间禁止开始汉化，避免后端的忙碌互斥报错。
+// setResourceSyncing 标记内置资源同步中；期间禁止开始汉化，避免后端的忙碌互斥报错。
 function setResourceSyncing(value: boolean): void {
   syncingResource = value;
   if (isPatching) {
@@ -2984,7 +2984,7 @@ function setResourceSyncing(value: boolean): void {
   }
   el.btnPatch.disabled = value || busy;
   if (el.btnPatchText) {
-    el.btnPatchText.textContent = value ? "同步词条中…" : "开始汉化";
+    el.btnPatchText.textContent = value ? "同步资源中…" : "开始汉化";
   }
   const hasUnavailable = bootstrap?.rules?.some((rule) => rule.status === "unavailable");
   if (hasUnavailable) {
@@ -2992,7 +2992,14 @@ function setResourceSyncing(value: boolean): void {
   }
 }
 
-// syncBuiltinResource 同步并校验内置资源，进度压在选择器上；
+// wantFontPack 判断这次同步要不要准备内置字体包。
+// 字体来源是自定义方案时用的是现场编译的贴图；没勾选「游戏字体」时也不会写字体，
+// 两种情况都不必下载约 37MB 的字体包。
+function wantFontPack(): boolean {
+  return config.replaceFont && fontSourceMode() === "package";
+}
+
+// syncBuiltinResource 同步并校验内置资源（词条、规则、表清单与字体包），进度压在选择器上；
 // 当前用的是自定义词条时只在后台进行，不占用选择器文字。
 async function syncBuiltinResource(): Promise<void> {
   if (busy || syncingResource || csvBusyText) {
@@ -3001,19 +3008,19 @@ async function syncBuiltinResource(): Promise<void> {
   const showOnPicker = !bootstrap?.csv.selected;
   setResourceSyncing(true);
   if (showOnPicker) {
-    beginCSVBusy("内置词条 同步中…");
+    beginCSVBusy("内置资源 同步中…");
   }
   try {
-    await call("SyncBuiltinResource");
+    await call("SyncBuiltinResource", wantFontPack());
     builtinSyncFailed = false;
     await reloadCSVContext();
     await reloadRules();
   } catch (err) {
     builtinSyncFailed = true;
     if (showOnPicker) {
-      log(`内置词条同步失败：${describeError(err)}`, "warn", "词条");
+      log(`内置资源同步失败：${describeError(err)}`, "warn", "词条");
     } else {
-      logDiag(`后台内置词条同步失败（当前使用自定义词条）：${describeError(err)}`);
+      logDiag(`后台内置资源同步失败（当前使用自定义词条）：${describeError(err)}`);
     }
   } finally {
     setResourceSyncing(false);
@@ -7589,6 +7596,10 @@ function wireEvents(): void {
     updateFontUiAssetState();
     void refreshFontBuild();
     void persistConfig();
+    // 刚勾上字体就先把字体包备好，免得开始汉化后才联网下载。
+    if (wantFontPack()) {
+      void syncBuiltinResource();
+    }
   });
 
   el.fontSource.addEventListener("change", () => {
@@ -7596,6 +7607,10 @@ function wireEvents(): void {
     updateFontUiAssetState();
     void refreshFontBuild();
     void persistConfig();
+    // 切回内置字体包同样提前准备，与勾选字体一样的道理。
+    if (wantFontPack()) {
+      void syncBuiltinResource();
+    }
   });
 
   el.preset.addEventListener("change", () => {
@@ -8821,7 +8836,8 @@ function wireRuntimeEvents(): void {
     }
   });
 
-  // 资源同步的进度直接压在内置词条选择器上；汉化期间的进度同时走顶部进度条。
+  // 内置资源同步的进度直接压在选择器上（词条与字体包共用一次同步）；
+  // 汉化期间触发的资源补齐走顶部进度条，不占用选择器文字。
   let pendingResourceProgress: PatchProgressEvent | null = null;
   let resourceRafId = 0;
   onEvent("resource-progress", (data) => {
@@ -8833,10 +8849,10 @@ function wireRuntimeEvents(): void {
         const current = pendingResourceProgress;
         if (!current) return;
         if (!isPatching && !syncingResource) return;
-        // 内置词条的同步进度直接压在选择器文字上，文案用后端给的当前阶段。
-        if (!bootstrap?.csv.selected && current.stage !== "font") {
+        // 内置资源的同步进度直接压在选择器文字上，文案用后端给的当前阶段。
+        if (syncingResource && !bootstrap?.csv.selected) {
           el.csvTrigger.classList.add("is-syncing");
-          const detail = current.detail || "同步词条";
+          const detail = current.detail || "同步资源";
           if (current.total > 0) {
             const pct = Math.min(100, Math.max(0, (current.done / current.total) * 100));
             el.csvSummary.textContent = `${detail} ${pct.toFixed(0)}%`;

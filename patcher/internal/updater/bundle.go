@@ -30,7 +30,7 @@ func VerifyZipBundle(resourceDir, zipName string, want BundleInfo) error {
 	return verifyExtractedDir(resourceDir, zipPath)
 }
 
-// zipMatches 只校验包文件自身哈希，解压内容是否一致由 dirMatchesZip 判断。
+// zipMatches 只校验包文件自身哈希，解压内容是否一致由 DirMatchesZip 判断。
 func zipMatches(resourceDir, zipName string, want BundleInfo) bool {
 	if want.SHA256 == "" {
 		return false
@@ -52,8 +52,9 @@ func bundleDirMatchesWithProgress(resourceDir, zipName string, want BundleInfo, 
 	return verifyExtractedDirWithProgress(resourceDir, filepath.Join(resourceDir, zipName), progress) == nil
 }
 
-// dirMatchesZip 校验解压目录与包内条目一一对应，返回首个不一致项。
-func dirMatchesZip(resourceDir, zipName string) error {
+// DirMatchesZip 校验解压目录与包内条目一一对应，返回首个不一致项。
+// 只读本地文件，不发网络请求；包内每个文件都比对大小与 CRC32。
+func DirMatchesZip(resourceDir, zipName string) error {
 	zipPath := filepath.Join(resourceDir, zipName)
 	if _, err := os.Stat(zipPath); err != nil {
 		return fmt.Errorf("缺少 %s: %w", zipName, err)

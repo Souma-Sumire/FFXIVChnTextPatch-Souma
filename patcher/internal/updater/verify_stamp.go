@@ -12,18 +12,29 @@ import (
 	"strings"
 )
 
-// verifyStampName 记录最近一次完整校验通过时的云端清单与本地文件指纹。
+// verifyStampName 记录最近一次校验通过时各模块的云端哈希与本地文件指纹。
 // 它放在资源目录内，随资源一起被用户看到的概率很低，写失败也不影响功能。
 const verifyStampName = ".verify.json"
 
-// verifyStamp 用来跳过重复的全量哈希校验。
-// 只要云端清单没变、本地 rawexd.zip 与元数据文件的大小和修改时间都没变，
-// 就直接判定未改动，省掉重算 SHA256。
+// verifyStamp 按模块分别记录，词条与字体互不牵连：
+// 词条几乎每周都更新而字体很少变，一次词条更新不该让字体重新校验，
+// 字体缺文件也不该把词条再下一遍。
 type verifyStamp struct {
-	Manifest string    `json:"manifest"`
-	Zip      fileStamp `json:"zip"`
-	Rules    fileStamp `json:"rules"`
-	Tables   fileStamp `json:"tables"`
+	CSV  bundleStamp `json:"csv"`
+	Font fontStamp   `json:"font"`
+}
+
+// bundleStamp 记录资源包自身：校验通过时云端清单里的包哈希与本地包文件指纹。
+type bundleStamp struct {
+	Hash string    `json:"hash"`
+	Zip  fileStamp `json:"zip"`
+}
+
+// fontStamp 额外记录解压目录：字体直接从目录写入客户端，目录被动过就不能算就绪。
+type fontStamp struct {
+	Hash string    `json:"hash"`
+	Zip  fileStamp `json:"zip"`
+	Dir  treeStamp `json:"dir"`
 }
 
 type fileStamp struct {
@@ -39,11 +50,6 @@ type treeStamp struct {
 	// 单靠文件数/总大小/mtime 之和，删一个文件再补一个同大小同时间的文件就能绕过；
 	// 逐文件指纹让增删、互换立刻现形，代价仍只是一次目录遍历。
 	EntriesDigest string `json:"entriesDigest"`
-}
-
-// manifestIdentity 取清单中决定资源内容的四个哈希，任一变化都视为云端资源已更新。
-func manifestIdentity(m *Manifest) string {
-	return m.RawEXD.SHA256 + "|" + m.Rules.SHA256 + "|" + m.Tables.SHA256
 }
 
 func readVerifyStamp(resourceDir string) *verifyStamp {
@@ -73,45 +79,62 @@ func writeVerifyStamp(resourceDir string, s verifyStamp) {
 	}
 }
 
-// buildVerifyStamp 在完整校验通过或更新完成后重新采集指纹。
-func buildVerifyStamp(resourceDir string, remote *Manifest) verifyStamp {
-	s := verifyStamp{Manifest: manifestIdentity(remote)}
-	if st, err := os.Stat(filepath.Join(resourceDir, "rawexd.zip")); err == nil {
-		s.Zip = fileStamp{Size: st.Size(), ModTime: st.ModTime().UnixNano()}
+func captureBundleStamp(zipPath, hash string) bundleStamp {
+	return bundleStamp{Hash: hash, Zip: statFile(zipPath)}
+}
+
+func captureFontStamp(resourceDir string, remote *Manifest) fontStamp {
+	if remote == nil || remote.Font.SHA256 == "" {
+		return fontStamp{}
 	}
-	if st, err := os.Stat(filepath.Join(resourceDir, "rules.json")); err == nil {
-		s.Rules = fileStamp{Size: st.Size(), ModTime: st.ModTime().UnixNano()}
+	s := fontStamp{
+		Hash: remote.Font.SHA256,
+		Zip:  statFile(filepath.Join(resourceDir, "font.zip")),
 	}
-	if st, err := os.Stat(filepath.Join(resourceDir, "tables.json")); err == nil {
-		s.Tables = fileStamp{Size: st.Size(), ModTime: st.ModTime().UnixNano()}
+	if dirStamp, ok := scanTreeStamp(filepath.Join(resourceDir, "font")); ok {
+		s.Dir = dirStamp
 	}
 	return s
 }
 
-// matches 判断本地资源是否仍是上次校验通过时的状态。
-func (s verifyStamp) matches(resourceDir string, remote *Manifest) bool {
-	if s.Manifest != manifestIdentity(remote) {
+func statFile(path string) fileStamp {
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() {
+		return fileStamp{}
+	}
+	return fileStamp{Size: st.Size(), ModTime: st.ModTime().UnixNano()}
+}
+
+func (s fileStamp) matches(path string) bool {
+	if s.Size == 0 && s.ModTime == 0 {
 		return false
 	}
-	st, err := os.Stat(filepath.Join(resourceDir, "rawexd.zip"))
-	if err != nil || s.Zip.Size != st.Size() || s.Zip.ModTime != st.ModTime().UnixNano() {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir() && s.Size == st.Size() && s.ModTime == st.ModTime().UnixNano()
+}
+
+// csvMatches 判断词条快照包是否仍是上次校验通过时的状态。
+func (s verifyStamp) csvMatches(resourceDir string, remote *Manifest) bool {
+	if remote == nil || s.CSV.Hash == "" || s.CSV.Hash != remote.RawEXD.SHA256 {
 		return false
 	}
-	if s.Rules.Size != 0 || s.Rules.ModTime != 0 {
-		if st, err := os.Stat(filepath.Join(resourceDir, "rules.json")); err != nil || s.Rules.Size != st.Size() || s.Rules.ModTime != st.ModTime().UnixNano() {
-			return false
-		}
-	} else if _, err := os.Stat(filepath.Join(resourceDir, "rules.json")); err == nil {
+	return s.CSV.Zip.matches(filepath.Join(resourceDir, "rawexd.zip"))
+}
+
+// fontMatches 判断字体包与解压目录是否仍是上次校验通过时的状态。
+// 云端清单里没有字体包时这一项恒为就绪，不必下载。
+func (s verifyStamp) fontMatches(resourceDir string, remote *Manifest) bool {
+	if remote == nil || remote.Font.SHA256 == "" {
+		return true
+	}
+	if s.Font.Hash != remote.Font.SHA256 || s.Font.Dir.Files == 0 {
 		return false
 	}
-	if s.Tables.Size != 0 || s.Tables.ModTime != 0 {
-		if st, err := os.Stat(filepath.Join(resourceDir, "tables.json")); err != nil || s.Tables.Size != st.Size() || s.Tables.ModTime != st.ModTime().UnixNano() {
-			return false
-		}
-	} else if _, err := os.Stat(filepath.Join(resourceDir, "tables.json")); err == nil {
+	if !s.Font.Zip.matches(filepath.Join(resourceDir, "font.zip")) {
 		return false
 	}
-	return true
+	dirStamp, ok := scanTreeStamp(filepath.Join(resourceDir, "font"))
+	return ok && dirStamp == s.Font.Dir
 }
 
 // scanTreeStamp 汇总目录下所有文件的数量、总大小、修改时间之和与逐文件指纹；
