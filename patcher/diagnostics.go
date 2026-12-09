@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -181,9 +182,23 @@ func (a *App) diagnosticsLines() []string {
 		manifestDesc = "读取失败: " + manifestErr.Error()
 	}
 
-	// 实际文件数与清单记录对不上，说明上次同步没写完，这比单独一个数字有用。
-	csvDesc := "目录缺失"
-	if count, err := countFilesWithExt(filepath.Join(resourceDir, "rawexd"), ".csv"); err == nil {
+	// 优先统计 rawexd.zip 内条目数，无 zip 时回退统计散落 rawexd 目录。
+	csvDesc := "缺失"
+	countCSV := func() (int, error) {
+		zipPath := filepath.Join(resourceDir, "rawexd.zip")
+		if zr, err := zip.OpenReader(zipPath); err == nil {
+			defer zr.Close()
+			n := 0
+			for _, f := range zr.File {
+				if !f.FileInfo().IsDir() && strings.HasSuffix(strings.ToLower(f.Name), ".csv") {
+					n++
+				}
+			}
+			return n, nil
+		}
+		return countFilesWithExt(filepath.Join(resourceDir, "rawexd"), ".csv")
+	}
+	if count, err := countCSV(); err == nil {
 		switch {
 		case manifest == nil || manifest.RawEXD.Count == 0:
 			csvDesc = fmt.Sprintf("%d", count)

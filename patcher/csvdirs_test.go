@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -517,5 +518,55 @@ func TestSearchCSVContent(t *testing.T) {
 	truncRes, err := app.SearchCSVContent("GLOBAL", "魔晶石", 2)
 	if err != nil || !truncRes.Truncated || len(truncRes.Hits) != 2 || truncRes.TotalHits != 3 {
 		t.Fatalf("截断逻辑不正确: res=%+v err=%v", truncRes, err)
+	}
+}
+
+// 仅存在 rawexd.zip（不解压 rawexd 目录）时，预览、全文搜索与制作自定义副本均应正常工作。
+func TestBuiltinZipSupportsPreviewSearchAndCopy(t *testing.T) {
+	resourceDir := t.TempDir()
+	writeTestTables(t, resourceDir)
+
+	zipPath := filepath.Join(resourceDir, "rawexd.zip")
+	zf, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	w, err := zw.Create("rawexd/Item.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("key,0,1\n#,Name,Description\noffset,0,4\nint32,str,str\n10,以太之光,镶嵌魔晶石\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = zf.Close()
+
+	app := NewApp()
+	app.resourceDirOverride = resourceDir
+	app.updater.LocalOnly = false
+
+	preview, err := app.PreviewCSVTable("GLOBAL", "Item", "", 0, 10)
+	if err != nil || len(preview.Rows) != 1 || preview.Rows[0][1] != "以太之光" {
+		t.Fatalf("zip 预览失败: preview=%+v err=%v", preview, err)
+	}
+
+	searchRes, err := app.SearchCSVContent("GLOBAL", "魔晶石", 10)
+	if err != nil || searchRes.TotalHits != 1 || searchRes.Hits[0].TableKey != "Item" {
+		t.Fatalf("zip 全文搜索失败: res=%+v err=%v", searchRes, err)
+	}
+
+	ctx, err := app.CopyBuiltinCSVDirectory("GLOBAL", false)
+	if err != nil {
+		t.Fatalf("从 rawexd.zip 制作副本失败: %v", err)
+	}
+	if !ctx.Custom || ctx.Selected == "" {
+		t.Fatalf("制作副本后应切换到自定义目录: %+v", ctx)
+	}
+	copied, err := os.ReadFile(filepath.Join(ctx.Selected, "Item.csv"))
+	if err != nil || !strings.Contains(string(copied), "以太之光") {
+		t.Fatalf("副本内容异常: %q err=%v", copied, err)
 	}
 }

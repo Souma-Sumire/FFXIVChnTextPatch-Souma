@@ -1,10 +1,12 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -133,8 +135,29 @@ func knownTableKeys(doc TablesDoc) map[string]bool {
 	return known
 }
 
-// scanCSVKeys 收集目录下全部 CSV 的相对路径键，与 tables.json 的 files 键同构。
+// scanCSVKeys 收集目录或 rawexd.zip 内全部 CSV 的相对路径键，与 tables.json 的 files 键同构。
 func scanCSVKeys(dir string) ([]string, error) {
+	if st, err := os.Stat(dir); err == nil && !st.IsDir() && strings.EqualFold(filepath.Ext(dir), ".zip") {
+		zr, err := zip.OpenReader(dir)
+		if err != nil {
+			return nil, err
+		}
+		defer zr.Close()
+		keys := make([]string, 0, len(zr.File))
+		for _, f := range zr.File {
+			if f.FileInfo().IsDir() || !strings.HasSuffix(strings.ToLower(f.Name), ".csv") {
+				continue
+			}
+			slashed := strings.TrimPrefix(strings.ReplaceAll(f.Name, "\\", "/"), "/")
+			if len(slashed) >= len("rawexd/") && strings.EqualFold(slashed[:len("rawexd/")], "rawexd/") {
+				slashed = slashed[len("rawexd/"):]
+			}
+			keys = append(keys, slashed[:len(slashed)-len(filepath.Ext(slashed))])
+		}
+		sort.Strings(keys)
+		return keys, nil
+	}
+
 	keys := make([]string, 0, 256)
 	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
@@ -309,6 +332,131 @@ func copyCSVTree(src, dst string, transform func([]byte) ([]byte, error), onProg
 	return firstErr
 }
 
+// copyCSVFromZip 并发从 rawexd.zip 读取条目并写出为可编辑的散落 CSV 副本。
+func copyCSVFromZip(zipPath, dst string, transform func([]byte) ([]byte, error), onProgress func(done, total int)) error {
+	raw, err := os.ReadFile(zipPath)
+	if err != nil {
+		return err
+	}
+	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		return err
+	}
+	type item struct {
+		file *zip.File
+		rel  string
+	}
+	items := make([]item, 0, len(zr.File))
+	dirs := make(map[string]struct{}, 64)
+	absDst, err := filepath.Abs(dst)
+	if err != nil {
+		return err
+	}
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		slashed := strings.TrimPrefix(strings.ReplaceAll(f.Name, "\\", "/"), "/")
+		if len(slashed) >= len("rawexd/") && strings.EqualFold(slashed[:len("rawexd/")], "rawexd/") {
+			slashed = slashed[len("rawexd/"):]
+		}
+		if slashed == "" {
+			continue
+		}
+		target := filepath.Join(absDst, filepath.FromSlash(slashed))
+		relCheck, relErr := filepath.Rel(absDst, target)
+		if relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
+			return fmt.Errorf("压缩包条目路径越界: %s", f.Name)
+		}
+		items = append(items, item{file: f, rel: filepath.FromSlash(slashed)})
+		if dir := filepath.Dir(target); dir != absDst {
+			dirs[dir] = struct{}{}
+		}
+	}
+	for d := range dirs {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return err
+		}
+	}
+	total := len(items)
+	if total == 0 {
+		return nil
+	}
+
+	const workers = 8
+	jobs := make(chan int, total)
+	for i := range items {
+		jobs <- i
+	}
+	close(jobs)
+
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+		done     atomic.Int64
+	)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				mu.Lock()
+				failed := firstErr != nil
+				mu.Unlock()
+				if failed {
+					return
+				}
+				it := items[idx]
+				rc, openErr := it.file.Open()
+				if openErr != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = openErr
+					}
+					mu.Unlock()
+					return
+				}
+				data, readErr := io.ReadAll(rc)
+				_ = rc.Close()
+				if readErr != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = readErr
+					}
+					mu.Unlock()
+					return
+				}
+				if transform != nil {
+					var convErr error
+					data, convErr = transform(data)
+					if convErr != nil {
+						mu.Lock()
+						if firstErr == nil {
+							firstErr = convErr
+						}
+						mu.Unlock()
+						return
+					}
+				}
+				if writeErr := os.WriteFile(filepath.Join(absDst, it.rel), data, 0o644); writeErr != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = writeErr
+					}
+					mu.Unlock()
+					return
+				}
+				if onProgress != nil {
+					onProgress(int(done.Add(1)), total)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
+}
+
 // copyCSVFile 一次读完再落盘：CSV 平均只有 11KB，比读写循环少两次系统调用。
 func copyCSVFile(src, dst string, transform func([]byte) ([]byte, error)) error {
 	data, err := os.ReadFile(src)
@@ -447,12 +595,44 @@ func (a *App) csvSelectedDir(resourceDir, regionKey string) string {
 	return normalizeCSVConfig(cfg.CSVDirs[regionKey]).Selected
 }
 
-// resolveCSVDir 返回本次汉化使用的词条目录；custom 为 true 表示用户自选目录。
+// builtinCSVSource 返回内置词条的实际读取路径（rawexd.zip 或散落 rawexd 目录）。
+// 本地开发构建优先读取工作区 rawexd 目录以便改完即生效；正式版优先直读 rawexd.zip 免解压。
+func (a *App) builtinCSVSource(resourceDir string) (string, bool) {
+	zipPath := filepath.Join(resourceDir, "rawexd.zip")
+	dirPath := filepath.Join(resourceDir, "rawexd")
+	hasZip := false
+	if st, err := os.Stat(zipPath); err == nil && !st.IsDir() {
+		hasZip = true
+	}
+	hasDir := false
+	if st, err := os.Stat(dirPath); err == nil && st.IsDir() {
+		hasDir = true
+	}
+	if a.updater != nil && a.updater.LocalOnly {
+		if hasDir {
+			return dirPath, false
+		}
+		if hasZip {
+			return zipPath, true
+		}
+		return dirPath, false
+	}
+	if hasZip {
+		return zipPath, true
+	}
+	if hasDir {
+		return dirPath, false
+	}
+	return zipPath, true
+}
+
+// resolveCSVDir 返回本次汉化使用的词条目录或 zip；custom 为 true 表示用户自选目录。
 func (a *App) resolveCSVDir(resourceDir, regionKey string) (string, bool, error) {
 	cfg := a.loadConfig(resourceDir)
 	conf := normalizeCSVConfig(cfg.CSVDirs[regionKey])
 	if conf.Selected == "" {
-		return filepath.Join(resourceDir, "rawexd"), false, nil
+		src, _ := a.builtinCSVSource(resourceDir)
+		return src, false, nil
 	}
 	doc := a.loadTablesDoc(resourceDir)
 	known := knownTableKeys(doc)
@@ -561,6 +741,9 @@ func (a *App) OpenCSVDirectory(language, path string) error {
 		return errors.New("只能打开词条目录列表中的目录")
 	}
 	if st, err := os.Stat(target); err != nil || !st.IsDir() {
+		if strings.EqualFold(target, defaultDir) && hasBuiltinCSV(resourceDir) {
+			return openInFileManager(resourceDir)
+		}
 		return fmt.Errorf("目录不存在: %s", target)
 	}
 	return openInFileManager(target)
@@ -619,12 +802,12 @@ func (a *App) CopyBuiltinCSVDirectory(language string, convert bool) (CSVContext
 	}
 	defer unlock()
 
-	srcDir := filepath.Join(resourceDir, "rawexd")
-	if st, err := os.Stat(srcDir); err != nil || !st.IsDir() {
+	srcPath, srcIsZip := a.builtinCSVSource(resourceDir)
+	if st, err := os.Stat(srcPath); err != nil || (srcIsZip && st.IsDir()) || (!srcIsZip && !st.IsDir()) {
 		return current, errors.New("内置词条尚未同步，没有可复制的 CSV；请先联网同步一次资源")
 	}
 	dstDir := customCSVDir(resourceDir)
-	if pathWithin(dstDir, srcDir) || pathWithin(srcDir, dstDir) {
+	if !srcIsZip && (pathWithin(dstDir, srcPath) || pathWithin(srcPath, dstDir)) {
 		return current, errors.New("自定义词条目录不能与内置词条目录重叠")
 	}
 	// 复制到临时目录，全部写完再改名成正式目录：进程被强杀时只会留下 .building，
@@ -641,7 +824,7 @@ func (a *App) CopyBuiltinCSVDirectory(language string, convert bool) (CSVContext
 			return current, errors.New("已存在内置词条副本，请先删除旧副本再生成繁体副本")
 		}
 		a.emitInfo(logTagCSV, "已选用现有词条副本")
-		if missing := missingCopyCount(dstDir, srcDir, knownTableKeys(doc)); missing > 0 {
+		if missing := missingCopyCount(dstDir, srcPath, knownTableKeys(doc)); missing > 0 {
 			a.emitWarn(logTagCSV, "词条副本缺少 %d 张数据表文件（缺失的表将保留原文），建议删除后重做", missing)
 		}
 	} else {
@@ -663,7 +846,7 @@ func (a *App) CopyBuiltinCSVDirectory(language string, convert bool) (CSVContext
 			return current, fmt.Errorf("创建自定义词条目录失败: %w", err)
 		}
 		var lastEmitNano atomic.Int64
-		copyErr := copyCSVTree(srcDir, tmpDir, transform, func(done, total int) {
+		onProgress := func(done, total int) {
 			if !a.hasUI() {
 				return
 			}
@@ -684,7 +867,13 @@ func (a *App) CopyBuiltinCSVDirectory(language string, convert bool) (CSVContext
 				Done:   int64(done),
 				Total:  int64(total),
 			})
-		})
+		}
+		var copyErr error
+		if srcIsZip {
+			copyErr = copyCSVFromZip(srcPath, tmpDir, transform, onProgress)
+		} else {
+			copyErr = copyCSVTree(srcPath, tmpDir, transform, onProgress)
+		}
 		if copyErr != nil {
 			_ = os.RemoveAll(tmpDir)
 			return current, fmt.Errorf("复制内置词条失败: %w", copyErr)
@@ -912,6 +1101,59 @@ type CSVPreviewResult struct {
 	HasMore   bool       `json:"hasMore"`
 }
 
+// readCSVFromSource 从目录或 rawexd.zip 读取单张 CSV 原文，供预览与全文搜索复用。
+type csvBlobReader struct {
+	dir      string
+	zipFiles map[string]*zip.File
+}
+
+func openCSVBlobReader(src string) (*csvBlobReader, error) {
+	if st, err := os.Stat(src); err == nil && !st.IsDir() && strings.EqualFold(filepath.Ext(src), ".zip") {
+		raw, err := os.ReadFile(src)
+		if err != nil {
+			return nil, err
+		}
+		zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+		if err != nil {
+			return nil, err
+		}
+		files := make(map[string]*zip.File, len(zr.File))
+		for _, f := range zr.File {
+			if f.FileInfo().IsDir() {
+				continue
+			}
+			key := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(f.Name, "\\", "/"), "/"))
+			key = strings.TrimPrefix(key, "rawexd/")
+			files[key] = f
+		}
+		return &csvBlobReader{zipFiles: files}, nil
+	}
+	return &csvBlobReader{dir: filepath.Clean(src)}, nil
+}
+
+func (r *csvBlobReader) read(tableKey string) ([]byte, error) {
+	if r.zipFiles != nil {
+		key := strings.ToLower(strings.ReplaceAll(tableKey, "\\", "/")) + ".csv"
+		f, ok := r.zipFiles[key]
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return nil, err
+		}
+		data, readErr := io.ReadAll(rc)
+		_ = rc.Close()
+		return data, readErr
+	}
+	csvPath := filepath.Clean(filepath.Join(r.dir, filepath.FromSlash(tableKey)+".csv"))
+	rel, relErr := filepath.Rel(r.dir, csvPath)
+	if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, errors.New("无效的表文件路径")
+	}
+	return os.ReadFile(csvPath)
+}
+
 // PreviewCSVTable 读取当前词条目录中指定表的内容片段供前端小窗预览。
 func (a *App) PreviewCSVTable(language, tableKey, query string, offset, limit int) (CSVPreviewResult, error) {
 	trimmedKey := strings.TrimSpace(strings.ReplaceAll(tableKey, "\\", "/"))
@@ -933,13 +1175,11 @@ func (a *App) PreviewCSVTable(language, tableKey, query string, offset, limit in
 	if err != nil {
 		return CSVPreviewResult{}, err
 	}
-	csvPath := filepath.Clean(filepath.Join(csvDir, filepath.FromSlash(trimmedKey)+".csv"))
-	rel, relErr := filepath.Rel(filepath.Clean(csvDir), csvPath)
-	if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return CSVPreviewResult{}, errors.New("无效的表文件路径")
+	reader, err := openCSVBlobReader(csvDir)
+	if err != nil {
+		return CSVPreviewResult{}, fmt.Errorf("打开词条来源失败: %w", err)
 	}
-
-	data, err := os.ReadFile(csvPath)
+	data, err := reader.read(trimmedKey)
 	if err != nil {
 		return CSVPreviewResult{}, fmt.Errorf("读取 CSV 文件失败: %w", err)
 	}
@@ -1140,6 +1380,11 @@ func (a *App) SearchCSVContent(language, query string, maxHits int) (CSVSearchRe
 		workers = len(entries)
 	}
 
+	reader, err := openCSVBlobReader(csvDir)
+	if err != nil {
+		return CSVSearchResult{}, fmt.Errorf("打开词条来源失败: %w", err)
+	}
+
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -1154,8 +1399,7 @@ func (a *App) SearchCSVContent(language, query string, maxHits int) (CSVSearchRe
 					return
 				}
 				entry := entries[idx]
-				csvPath := filepath.Join(csvDir, filepath.FromSlash(entry.Key)+".csv")
-				data, readErr := os.ReadFile(csvPath)
+				data, readErr := reader.read(entry.Key)
 				if readErr != nil {
 					continue
 				}

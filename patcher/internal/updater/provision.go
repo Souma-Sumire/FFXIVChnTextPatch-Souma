@@ -101,9 +101,7 @@ func (u *Updater) Provision(ctx context.Context, resourceDir string, progress Pr
 	}
 	progress("verify", "校验 CSV 快照包", 0, 0)
 	cloudCSVOK := local != nil && local.RawEXD.SHA256 == remote.RawEXD.SHA256 &&
-		bundleDirMatchesWithProgress(resourceDir, "rawexd.zip", remote.RawEXD, func(done, total int64) {
-			progress("verify", "核对 CSV 文件", done, total)
-		})
+		zipMatches(resourceDir, "rawexd.zip", remote.RawEXD)
 	if metaModulesComplete(resourceDir, local, remote, cloudCSVOK) {
 		writeVerifyStamp(resourceDir, buildVerifyStamp(resourceDir, remote))
 		progress("done", "资源已是最新", 1, 1)
@@ -112,23 +110,13 @@ func (u *Updater) Provision(ctx context.Context, resourceDir string, progress Pr
 	st.Updated = true
 
 	if !cloudCSVOK {
-		zipPath := filepath.Join(resourceDir, "rawexd.zip")
-		if zipMatches(resourceDir, "rawexd.zip", remote.RawEXD) {
-			// 快照包本身可信，只是解压目录被改动或缺失：直接重新解压，无需重新下载。
-			progress("rawexd", "解压 CSV 文件", 0, 0)
-			if err := ExtractZipWithProgress(zipPath, resourceDir, func(done, total int64) {
-				progress("rawexd", "解压 CSV 文件", done, total)
-			}); err != nil {
-				return st, fmt.Errorf("解压 rawexd.zip 失败: %w", err)
-			}
-		} else {
+		if !zipMatches(resourceDir, "rawexd.zip", remote.RawEXD) {
 			progress("rawexd", "下载 CSV 快照包", 0, 0)
-			if err := u.downloadZip(ctx, resourceDir, "rawexd.zip", remote.RawEXD, true, zipProgress{
-				stage:   "rawexd",
-				dl:      "下载 CSV 快照包",
-				verify:  "校验 CSV 快照包",
-				extract: "解压 CSV 文件",
-				emit:    progress,
+			if err := u.downloadZip(ctx, resourceDir, "rawexd.zip", remote.RawEXD, true, false, zipProgress{
+				stage:  "rawexd",
+				dl:     "下载 CSV 快照包",
+				verify: "校验 CSV 快照包",
+				emit:   progress,
 			}); err != nil {
 				return st, err
 			}
@@ -182,10 +170,12 @@ func (u *Updater) provisionLocal(resourceDir string, progress ProgressFunc) (Res
 	var st ResourceStatus
 	progress("verify", "校验本地资源", 0, 0)
 	csvDir := filepath.Join(resourceDir, "rawexd")
+	csvZip := filepath.Join(resourceDir, "rawexd.zip")
 	if !dirExists(csvDir) {
-		return st, fmt.Errorf("本地开发构建不下载云端资源，但 %s 不存在", csvDir)
-	}
-	if entries, err := os.ReadDir(csvDir); err != nil || len(entries) == 0 {
+		if stZip, err := os.Stat(csvZip); err != nil || stZip.IsDir() {
+			return st, fmt.Errorf("本地开发构建不下载云端资源，但 %s 不存在", csvDir)
+		}
+	} else if entries, err := os.ReadDir(csvDir); err != nil || len(entries) == 0 {
 		return st, fmt.Errorf("本地开发构建不下载云端资源，但 %s 为空或不可读", csvDir)
 	}
 	tablesPath := filepath.Join(resourceDir, "tables.json")
@@ -240,7 +230,7 @@ func (u *Updater) EnsureFontPack(ctx context.Context, resourceDir string, progre
 		return nil
 	}
 	progress("font", "下载字体包", 0, 0)
-	if err := u.downloadZip(ctx, resourceDir, "font.zip", remote.Font, true, zipProgress{
+	if err := u.downloadZip(ctx, resourceDir, "font.zip", remote.Font, true, true, zipProgress{
 		stage:   "font",
 		dl:      "下载字体包",
 		verify:  "校验字体包",
@@ -305,7 +295,7 @@ func (zp zipProgress) report(detail string, done, total int64) {
 	}
 }
 
-func (u *Updater) downloadZip(ctx context.Context, resourceDir, zipName string, want BundleInfo, keep bool, zp zipProgress) error {
+func (u *Updater) downloadZip(ctx context.Context, resourceDir, zipName string, want BundleInfo, keep, extract bool, zp zipProgress) error {
 	var lastErr error
 	for _, node := range u.nodes() {
 		if ctx.Err() != nil {
@@ -347,14 +337,16 @@ func (u *Updater) downloadZip(ctx context.Context, resourceDir, zipName string, 
 				continue
 			}
 		}
-		zp.report(zp.extract, 0, 0)
-		if err := ExtractZipWithProgress(zipPath, resourceDir, func(done, total int64) {
-			zp.report(zp.extract, done, total)
-		}); err != nil {
-			u.diag("下载 %s：节点 %s 解压失败（%v）", zipName, nodeName, err)
-			lastErr = fmt.Errorf("解压 %s 失败: %w", zipName, err)
-			_ = os.Remove(tmp)
-			continue
+		if extract {
+			zp.report(zp.extract, 0, 0)
+			if err := ExtractZipWithProgress(zipPath, resourceDir, func(done, total int64) {
+				zp.report(zp.extract, done, total)
+			}); err != nil {
+				u.diag("下载 %s：节点 %s 解压失败（%v）", zipName, nodeName, err)
+				lastErr = fmt.Errorf("解压 %s 失败: %w", zipName, err)
+				_ = os.Remove(tmp)
+				continue
+			}
 		}
 		if !keep {
 			_ = os.Remove(tmp)
@@ -535,7 +527,7 @@ func modulesComplete(resourceDir string, local, remote *Manifest) bool {
 		return false
 	}
 	csvOK := local.RawEXD.SHA256 == remote.RawEXD.SHA256 &&
-		bundleDirMatches(resourceDir, "rawexd.zip", remote.RawEXD)
+		zipMatches(resourceDir, "rawexd.zip", remote.RawEXD)
 	return metaModulesComplete(resourceDir, local, remote, csvOK)
 }
 
@@ -557,6 +549,9 @@ func ReadLocalManifest(resourceDir string) (*Manifest, error) {
 func HasLocalResource(resourceDir string) bool {
 	if _, err := os.Stat(filepath.Join(resourceDir, "tables.json")); err != nil {
 		return false
+	}
+	if st, err := os.Stat(filepath.Join(resourceDir, "rawexd.zip")); err == nil && !st.IsDir() {
+		return true
 	}
 	return dirExists(filepath.Join(resourceDir, "rawexd"))
 }

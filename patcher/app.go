@@ -605,6 +605,15 @@ func isWritableDir(dir string) bool {
 	return err == nil
 }
 
+// hasBuiltinCSV 判断资源目录中是否已有可用的内置词条（rawexd.zip 或散落 rawexd 目录）。
+func hasBuiltinCSV(resourceDir string) bool {
+	if st, err := os.Stat(filepath.Join(resourceDir, "rawexd.zip")); err == nil && !st.IsDir() {
+		return true
+	}
+	st, err := os.Stat(filepath.Join(resourceDir, "rawexd"))
+	return err == nil && st.IsDir()
+}
+
 func resolveResourceDir() string {
 	resourceDirOnce.Do(func() {
 		if inAppBundle(executableDir()) {
@@ -619,7 +628,7 @@ func resolveResourceDir() string {
 			filepath.Join(executableDir(), "resource"),
 		}
 		for _, dir := range existing {
-			if st, err := os.Stat(filepath.Join(dir, "rawexd")); err == nil && st.IsDir() && isWritableDir(dir) {
+			if hasBuiltinCSV(dir) && isWritableDir(dir) {
 				resourceDirPath = dir
 				return
 			}
@@ -759,8 +768,8 @@ func loadRules(resourceDir string) ([]pipeline.Rule, error) {
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		// 资源尚未同步时由首次汉化或手动同步处理，此处不重复提示；
-		// 已存在词条目录却缺规则文件，说明资源同步不完整。
-		if _, statErr := os.Stat(filepath.Join(resourceDir, "rawexd")); statErr == nil {
+		// 已存在词条资源却缺规则文件，说明资源同步不完整。
+		if hasBuiltinCSV(resourceDir) {
 			return pipeline.DataLessRules(), errors.New("规则数据 rules.json 缺失，相关选项不可用")
 		}
 		return pipeline.DataLessRules(), nil
@@ -1000,8 +1009,7 @@ func resourceIncomplete(resourceDir string, custom bool) bool {
 	if custom {
 		return false
 	}
-	_, err := os.Stat(filepath.Join(resourceDir, "rawexd"))
-	return err != nil
+	return !hasBuiltinCSV(resourceDir)
 }
 
 // resourceSyncStale 判断内置词条是否需要在开始汉化前重新确认云端版本。

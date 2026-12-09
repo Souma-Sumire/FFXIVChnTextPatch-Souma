@@ -17,13 +17,11 @@ import (
 const verifyStampName = ".verify.json"
 
 // verifyStamp 用来跳过重复的全量哈希校验。
-// 只要云端清单没变、本地文件的数量/大小/修改时间之和也没变，
-// 就说明内容没有被改动过：7114 个 CSV 的 CRC 核对可以退化成一次目录遍历（约 15ms），
-// 目录被改过或清单更新时才回到完整校验。
+// 只要云端清单没变、本地 rawexd.zip 与元数据文件的大小和修改时间都没变，
+// 就直接判定未改动，省掉重算 SHA256。
 type verifyStamp struct {
 	Manifest string    `json:"manifest"`
 	Zip      fileStamp `json:"zip"`
-	CSV      treeStamp `json:"csv"`
 	Rules    fileStamp `json:"rules"`
 	Tables   fileStamp `json:"tables"`
 }
@@ -87,7 +85,6 @@ func buildVerifyStamp(resourceDir string, remote *Manifest) verifyStamp {
 	if st, err := os.Stat(filepath.Join(resourceDir, "tables.json")); err == nil {
 		s.Tables = fileStamp{Size: st.Size(), ModTime: st.ModTime().UnixNano()}
 	}
-	s.CSV, _ = scanTreeStamp(filepath.Join(resourceDir, "rawexd"))
 	return s
 }
 
@@ -114,8 +111,7 @@ func (s verifyStamp) matches(resourceDir string, remote *Manifest) bool {
 	} else if _, err := os.Stat(filepath.Join(resourceDir, "tables.json")); err == nil {
 		return false
 	}
-	csv, ok := scanTreeStamp(filepath.Join(resourceDir, "rawexd"))
-	return ok && csv == s.CSV
+	return true
 }
 
 // scanTreeStamp 汇总目录下所有文件的数量、总大小、修改时间之和与逐文件指纹；

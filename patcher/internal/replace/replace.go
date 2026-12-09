@@ -128,9 +128,9 @@ func ReplaceEXDF(opts Options) (Stats, error) {
 		targetLangs[i] = strings.ToUpper(strings.TrimSpace(l))
 	}
 
-	absCSVBase, err := filepath.Abs(opts.CSVResourceDir)
+	csvSrc, err := openCSVSource(opts.CSVResourceDir)
 	if err != nil {
-		return stats, fmt.Errorf("解析 CSV 目录失败: %w", err)
+		return stats, err
 	}
 
 	type builtEXDF struct {
@@ -200,11 +200,6 @@ func ReplaceEXDF(opts Options) (Stats, error) {
 			return res
 		}
 		csvRel := exhPath[4:dotIdx]
-		csvPath, ok := safeJoinUnderAbs(absCSVBase, filepath.FromSlash(csvRel)+".csv")
-		if !ok {
-			res.logs = append(res.logs, fmt.Sprintf("跳过异常路径 %s", exhPath))
-			return res
-		}
 
 		type exdTarget struct {
 			name  string
@@ -225,7 +220,7 @@ func ReplaceEXDF(opts Options) (Stats, error) {
 			return res
 		}
 
-		offsetMap, dataMap, err := loadCSV(csvPath)
+		offsetMap, dataMap, err := csvSrc.loadTable(csvRel)
 		if err != nil {
 			// 自定义词条目录允许只包含部分表，缺文件属于预期情况，不逐表刷日志。
 			if !(opts.QuietMissingCSV && errors.Is(err, os.ErrNotExist)) {
@@ -388,6 +383,10 @@ func loadCSV(path string) (map[int]int, map[int][]string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	return parseCSVRows(path, rows)
+}
+
+func parseCSVRows(path string, rows [][]string) (map[int]int, map[int][]string, error) {
 	if len(rows) < 2 {
 		return nil, nil, fmt.Errorf("CSV (%s) 行数不足 (%d 行)", path, len(rows))
 	}

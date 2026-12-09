@@ -127,10 +127,11 @@ func TestProvisionDownloadsFullResource(t *testing.T) {
 			t.Fatalf("%s 内容不一致: %q", key, got)
 		}
 	}
-	for _, key := range []string{"rawexd/A.csv", "rawexd/quest/B.csv"} {
-		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(key))); err != nil {
-			t.Fatalf("快照包未解压出 %s", key)
-		}
+	if _, err := os.Stat(filepath.Join(dir, "rawexd.zip")); err != nil {
+		t.Fatalf("应保存 rawexd.zip: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "rawexd")); !os.IsNotExist(err) {
+		t.Fatalf("内置词条直接从 rawexd.zip 读取，不应解压出 rawexd 目录: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "manifest.json")); err != nil {
 		t.Fatal("应写入 manifest.json")
@@ -325,6 +326,17 @@ func TestHasLocalResourceWithoutManifest(t *testing.T) {
 	if !HasLocalResource(dir) {
 		t.Fatal("rawexd 与 tables.json 齐全时应判定为可用")
 	}
+
+	dirZip := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dirZip, "tables.json"), []byte(`{"files":["A"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirZip, "rawexd.zip"), []byte("zip"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !HasLocalResource(dirZip) {
+		t.Fatal("rawexd.zip 与 tables.json 齐全时应判定为可用")
+	}
 }
 
 // 字体包不参与启动同步，只在真正需要字体替换时按需下载。
@@ -381,12 +393,8 @@ func TestProvisionAndFontPackReportVerifyAndExtractProgress(t *testing.T) {
 	dir := t.TempDir()
 
 	var csvDetails []string
-	var sawExtractTotal bool
 	status, err := node.updater().Provision(context.Background(), dir, func(stage, detail string, done, total int64) {
 		csvDetails = append(csvDetails, detail)
-		if detail == "解压 CSV 文件" && total > 0 && done == total {
-			sawExtractTotal = true
-		}
 	})
 	if err != nil {
 		t.Fatalf("Provision 失败: %v", err)
@@ -394,7 +402,7 @@ func TestProvisionAndFontPackReportVerifyAndExtractProgress(t *testing.T) {
 	if status.CSVCount != 2 || !status.CSVUpdated || !status.RulesUpdated || !status.TablesUpdated {
 		t.Fatalf("状态字段不符合预期: %+v", status)
 	}
-	for _, want := range []string{"下载 CSV 快照包", "校验 CSV 快照包", "解压 CSV 文件"} {
+	for _, want := range []string{"下载 CSV 快照包", "校验 CSV 快照包"} {
 		found := false
 		for _, got := range csvDetails {
 			if got == want {
@@ -406,8 +414,10 @@ func TestProvisionAndFontPackReportVerifyAndExtractProgress(t *testing.T) {
 			t.Fatalf("Provision 缺少阶段 %q，实际序列: %v", want, csvDetails)
 		}
 	}
-	if !sawExtractTotal {
-		t.Fatalf("解压 CSV 文件未报告完成总量，实际序列: %v", csvDetails)
+	for _, got := range csvDetails {
+		if got == "解压 CSV 文件" {
+			t.Fatalf("内置词条免解压，不应报告阶段 %q，实际序列: %v", got, csvDetails)
+		}
 	}
 
 	var fontDetails []string

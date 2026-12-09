@@ -55,7 +55,10 @@ func TestReplacePipelineSelfConsistent(t *testing.T) {
 	origTextDatSize := mustSize(t, filepath.Join(gameDir, "0a0000.win32.dat0"))
 	origFontDatSize := mustSize(t, filepath.Join(gameDir, "000000.win32.dat0"))
 
-	csvDir := repoPath("resource", "rawexd")
+	csvDir := repoPath("resource", "rawexd.zip")
+	if _, err := os.Stat(csvDir); err != nil {
+		csvDir = repoPath("resource", "rawexd")
+	}
 	fontDir := repoPath("resource", "font")
 
 	// 关闭全部附加选项：本测试只校验写入与编码链路，规则行为由 pipeline 单测覆盖。

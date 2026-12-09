@@ -60,18 +60,18 @@ func TestVerifyZipBundleDetectsBadZipHash(t *testing.T) {
 	}
 }
 
-// 解压目录被改动时，Provision 应使用保留下来的快照包重新解压，而不是重新下载。
-func TestProvisionRepairsTamperedCSVFromKeptZip(t *testing.T) {
+// rawexd.zip 被篡改时，Provision 应检测到哈希不一致并重新下载修复。
+func TestProvisionRepairsTamperedZip(t *testing.T) {
 	node, _ := provisionFixture(t)
 	dir := t.TempDir()
 	if _, err := node.updater().Provision(context.Background(), dir, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "rawexd.zip")); err != nil {
+	zipPath := filepath.Join(dir, "rawexd.zip")
+	if _, err := os.Stat(zipPath); err != nil {
 		t.Fatalf("应保留 rawexd.zip: %v", err)
 	}
-	csvPath := filepath.Join(dir, "rawexd", "A.csv")
-	if err := os.WriteFile(csvPath, []byte("csv-x"), 0o644); err != nil {
+	if err := os.WriteFile(zipPath, []byte("tampered-zip"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	before := node.hits.Load()
@@ -81,12 +81,12 @@ func TestProvisionRepairsTamperedCSVFromKeptZip(t *testing.T) {
 		t.Fatalf("Provision 失败: %v", err)
 	}
 	if !status.CSVUpdated {
-		t.Fatalf("应修复被改动的 CSV: %+v", status)
+		t.Fatalf("应修复被篡改的 rawexd.zip: %+v", status)
 	}
-	if got, err := os.ReadFile(csvPath); err != nil || string(got) != "csv-a" {
-		t.Fatalf("CSV 未恢复: %q %v", got, err)
+	if !zipMatches(dir, "rawexd.zip", node.manifest.RawEXD) {
+		t.Fatal("rawexd.zip 未恢复为有效快照包")
 	}
-	if got := node.hits.Load(); got != before {
-		t.Fatalf("快照包完好时不应重新下载，新增请求 %d", got-before)
+	if got := node.hits.Load(); got <= before {
+		t.Fatalf("快照包损坏时应重新下载，实际新增请求 %d", got-before)
 	}
 }

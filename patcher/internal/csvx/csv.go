@@ -14,6 +14,16 @@ import (
 	"strings"
 )
 
+// ParseStrict 严格解析 CSV 字节流（UTF-8，自动去除 BOM），
+// 引号未闭合等结构错误返回 error。
+func ParseStrict(data []byte) ([][]string, error) {
+	rows, err := parse(data, true)
+	if err != nil {
+		return nil, fmt.Errorf("解析 CSV 失败: %w", err)
+	}
+	return rows, nil
+}
+
 // ParseFile 读取并解析 CSV 文件（UTF-8，自动去除 BOM）。
 // 引号未闭合等结构错误会返回 error，由调用方决定是否跳过该表。
 func ParseFile(path string) ([][]string, error) {
@@ -21,11 +31,7 @@ func ParseFile(path string) ([][]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("读取 CSV 失败: %w", err)
 	}
-	rows, err := parse(data, true)
-	if err != nil {
-		return nil, fmt.Errorf("解析 CSV 失败: %w", err)
-	}
-	return rows, nil
+	return ParseStrict(data)
 }
 
 // Parse 解析 CSV 字节流。结构错误按当前行截断，不返回错误；

@@ -46,7 +46,7 @@ func TestDiagnosticsReportsMissingResourceAsAbsent(t *testing.T) {
 	app.resourceDirOverride = t.TempDir()
 
 	joined := strings.Join(app.GetDiagnostics(), "\n")
-	for _, want := range []string{"清单：未生成", "表清单=未生成", "CSV=目录缺失"} {
+	for _, want := range []string{"清单：未生成", "表清单=未生成", "CSV=缺失"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("诊断信息缺少 %q\n%s", want, joined)
 		}
