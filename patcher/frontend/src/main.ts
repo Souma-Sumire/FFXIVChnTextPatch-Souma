@@ -8992,11 +8992,13 @@ function wireRuntimeEvents(): void {
           if (current.stage === "font") {
             renderFontPackProgress(current);
             if (!bootstrap?.csv.selected) {
-              // 词条已下完，选择器不再显示进度，避免停在「下载 CSV 快照包 100%」。
+              // 词条这一项已经走完，选择器直接回到常态：收掉进度条，文字写回与
+              // renderCSVTrigger 相同的「内置词条」。中途若换成临时字样，
+              // 收尾时再变回常态又是一次闪动。
               el.csvTrigger.classList.remove("is-syncing");
               el.csvSyncBar.classList.remove("is-pending");
               el.csvSyncBar.style.width = "0%";
-              el.csvSummary.textContent = "内置词条 已就绪";
+              el.csvSummary.textContent = "内置词条";
             }
           } else if (current.stage !== "done" && !bootstrap?.csv.selected) {
             // 终态（资源已更新／资源已是最新）不点亮选择器：它排在字体阶段之后，
