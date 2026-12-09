@@ -2301,6 +2301,15 @@ function beginCSVBusy(text: string): void {
   el.csvSummary.textContent = text;
 }
 
+// markCSVBusy 只占住选择器，不动文字与进度条。
+// 整次资源同步的开始和「获取资源清单」都是全局步骤，不该显示成词条这一项的动作；
+// 词条自己的文字与进度只在真正校验/下载 CSV 时才出现。
+function markCSVBusy(): void {
+  csvBusyText = "资源同步中";
+  el.csvTrigger.classList.remove("is-invalid");
+  updateTextScopeState();
+}
+
 function endCSVBusy(): void {
   if (!csvBusyText) {
     return;
@@ -3118,7 +3127,7 @@ async function syncBuiltinResource(): Promise<void> {
   const showOnPicker = !bootstrap?.csv.selected;
   setResourceSyncing(true);
   if (showOnPicker) {
-    beginCSVBusy("内置资源 同步中…");
+    markCSVBusy();
   }
   try {
     await call("SyncBuiltinResource", wantFontPack());
@@ -8975,8 +8984,10 @@ function wireRuntimeEvents(): void {
     }
   });
 
-  // 内置资源同步的进度分两处显示：词条/规则/表清单压在选择器上，字体包压在字体来源旁；
-  // 汉化期间触发的资源补齐走顶部进度条，不占用这两处文字。
+  // 内置资源同步的进度按项分派：真正校验/下载 CSV 时压在选择器上，字体包压在字体来源旁。
+  // 「获取资源清单」属于整次同步，不占用任何一处文字；汉化期间触发的资源补齐走顶部进度条。
+  // manifest 是全局清单步骤，done 是终态，两者都不画到选择器上。
+  const CSV_PROGRESS_STAGES = new Set(["verify", "rawexd", "meta"]);
   let pendingResourceProgress: PatchProgressEvent | null = null;
   let resourceRafId = 0;
   onEvent("resource-progress", (data) => {
@@ -9002,9 +9013,7 @@ function wireRuntimeEvents(): void {
               el.csvSyncBar.style.width = "0%";
               el.csvSummary.textContent = "内置词条";
             }
-          } else if (current.stage !== "done" && !bootstrap?.csv.selected) {
-            // 终态（资源已更新／资源已是最新）不点亮选择器：它排在字体阶段之后，
-            // 再刷一遍会让人以为词条又重下了一次。
+          } else if (CSV_PROGRESS_STAGES.has(current.stage) && !bootstrap?.csv.selected) {
             clearFontPackProgress();
             el.csvTrigger.classList.add("is-syncing");
             const detail = current.detail || "同步资源";
