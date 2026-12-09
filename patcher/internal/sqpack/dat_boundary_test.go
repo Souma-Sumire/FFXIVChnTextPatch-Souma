@@ -151,3 +151,41 @@ func TestExtractFileKeepsEmptyBlockSentinel(t *testing.T) {
 		t.Fatalf("空块应返回 ErrEmptyDatBlock，got=%v", err)
 	}
 }
+
+// 只读 mmap 打开 dat 时允许另一句柄向末尾追加，且 Close 后可正常 Truncate（保障异常回滚）。
+func TestDatMmapAllowsAppendAndTruncateAfterClose(t *testing.T) {
+	path := writeDat(t, 128, 2, 4, 1, []byte("payload"))
+	origSize := int64(24 + len("payload"))
+
+	d, err := OpenDat(path)
+	if err != nil {
+		t.Fatalf("OpenDat 失败: %v", err)
+	}
+	hdr, err := d.ReadAt(0, 24)
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("ReadAt 失败: %v", err)
+	}
+	// 修改 ReadAt 返回的副本不应触发只读映射页写入异常。
+	hdr[0] ^= 0xFF
+
+	wf, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("打开写句柄失败: %v", err)
+	}
+	if _, err := wf.WriteAt([]byte("appended-bytes"), origSize); err != nil {
+		_ = wf.Close()
+		_ = d.Close()
+		t.Fatalf("只读 mmap 期间向末尾追加写失败: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		_ = wf.Close()
+		t.Fatalf("关闭 DatFile 失败: %v", err)
+	}
+	if err := wf.Truncate(origSize); err != nil {
+		_ = wf.Close()
+		t.Fatalf("Close 后 Truncate 失败: %v", err)
+	}
+	_ = wf.Close()
+}

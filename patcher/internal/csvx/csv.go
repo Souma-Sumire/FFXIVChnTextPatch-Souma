@@ -37,8 +37,10 @@ func Parse(data []byte) [][]string {
 
 func parse(data []byte, strict bool) ([][]string, error) {
 	s := string(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
-	var rows [][]string
-	row := make([]string, 0, 16)
+	estRows := strings.Count(s, "\n") + 1
+	rows := make([][]string, 0, estRows)
+	// 用连续 backing 数组承载各行切片，避免百万级小 slice 独立堆分配。
+	cells := make([]string, 0, estRows*4)
 	i := 0
 	n := len(s)
 
@@ -65,7 +67,7 @@ func parse(data []byte, strict bool) ([][]string, error) {
 			continue
 		}
 
-		row = row[:0]
+		rowStart := len(cells)
 		for {
 			// 未加引号字段：先跳过前导空白。
 			for i < n && (s[i] == ' ' || s[i] == '\t') {
@@ -127,7 +129,7 @@ func parse(data []byte, strict bool) ([][]string, error) {
 				}
 				val = strings.TrimRight(s[start:i], " \t")
 			}
-			row = append(row, val)
+			cells = append(cells, val)
 
 			if i < n && s[i] == ',' {
 				i++
@@ -141,7 +143,7 @@ func parse(data []byte, strict bool) ([][]string, error) {
 		if i < n && s[i] == '\n' {
 			i++
 		}
-		rows = append(rows, append([]string(nil), row...))
+		rows = append(rows, cells[rowStart:len(cells):len(cells)])
 	}
 	return rows, nil
 }

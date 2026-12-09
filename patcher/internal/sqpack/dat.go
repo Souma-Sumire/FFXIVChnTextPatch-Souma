@@ -30,8 +30,9 @@ const maxBlockEntrySize = 20
 
 // DatFile 对应旧版 SqPackDatFile，只实现本项目需要的类型 2 / 类型 4 解包。
 type DatFile struct {
-	f    *os.File
-	size int64
+	f      *os.File
+	size   int64
+	mapped []byte
 }
 
 // OpenDat 打开 SqPack dat 文件。
@@ -45,22 +46,42 @@ func OpenDat(path string) (*DatFile, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("获取 dat 文件信息失败 (%s): %w", path, err)
 	}
-	return &DatFile{f: f, size: st.Size()}, nil
+	size := st.Size()
+	return &DatFile{f: f, size: size, mapped: mmapDatReadOnly(f, size)}, nil
 }
 
 // Close 关闭 dat 文件。
 func (d *DatFile) Close() error {
+	if d.mapped != nil {
+		unmapDat(d.mapped)
+		d.mapped = nil
+	}
 	return d.f.Close()
 }
 
 // ReadAt 从 dat 文件绝对偏移处读取原始字节（用于读取块头）。
 func (d *DatFile) ReadAt(off int64, n int) ([]byte, error) {
-	return d.readAt(off, n)
+	src, err := d.readAt(off, n)
+	if err != nil {
+		return nil, err
+	}
+	if d.mapped != nil {
+		cp := make([]byte, len(src))
+		copy(cp, src)
+		return cp, nil
+	}
+	return src, nil
 }
 
 func (d *DatFile) readAt(off int64, n int) ([]byte, error) {
 	if n < 0 {
 		return nil, fmt.Errorf("非法读取长度 (%s): %d", d.f.Name(), n)
+	}
+	if d.mapped != nil {
+		if off < 0 || off > int64(len(d.mapped)) || int64(n) > int64(len(d.mapped))-off {
+			return nil, fmt.Errorf("读取 dat (%s) 失败 (off=%d len=%d): %w", d.f.Name(), off, n, io.EOF)
+		}
+		return d.mapped[off : off+int64(n)], nil
 	}
 	buf := make([]byte, n)
 	if _, err := d.f.ReadAt(buf, off); err != nil {

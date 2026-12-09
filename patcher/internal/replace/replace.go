@@ -221,6 +221,10 @@ func ReplaceEXDF(opts Options) (Stats, error) {
 			}
 		}
 
+		if len(targets) == 0 {
+			return res
+		}
+
 		offsetMap, dataMap, err := loadCSV(csvPath)
 		if err != nil {
 			// 自定义词条目录允许只包含部分表，缺文件属于预期情况，不逐表刷日志。
@@ -281,19 +285,20 @@ func ReplaceEXDF(opts Options) (Stats, error) {
 	jobs := make(chan tableJob, workers*2)
 	results := make(chan tableResult, workers*2)
 
+	// 所有 worker 共享一份只读 datCache（底层采用只读 mmap 无锁访问），避免重复映射与句柄开销。
+	sharedCache := newDatCache()
+	defer sharedCache.Close()
+
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			// 每个 worker 独立持有只读 dat 句柄，避免 Windows 上共享 *os.File.ReadAt 的内部锁争抢。
-			cache := newDatCache()
-			defer cache.Close()
 			for job := range jobs {
 				if workCtx.Err() != nil {
 					return
 				}
-				res := processTable(cache, job.exhPath)
+				res := processTable(sharedCache, job.exhPath)
 				select {
 				case results <- res:
 				case <-workCtx.Done():
@@ -359,6 +364,8 @@ func ReplaceEXDF(opts Options) (Stats, error) {
 			stats.Tables++
 		}
 	}
+	// 所有读盘 worker 已退出，提前解除只读 mmap 以便后续写回与异常回滚。
+	sharedCache.Close()
 	if firstErr != nil {
 		_ = datWriter.Flush()
 		return stats, firstErr
@@ -433,6 +440,13 @@ func buildEntries(exh *exd.EXHF, file *exd.File, tableName string,
 
 	hasRules := rules != nil && rules.HasEnabled()
 	out := make(map[int32][]byte, len(file.Entries))
+	origTotal := 0
+	for _, v := range file.Entries {
+		origTotal += len(v)
+	}
+	arena := make([]byte, 0, origTotal+len(file.Entries)*8)
+	var zeroPad [4]byte
+
 	processed := 0
 	var chunkBuf []byte
 	var newString []byte
@@ -475,14 +489,15 @@ func buildEntries(exh *exd.EXHF, file *exd.File, tableName string,
 					target = rules.Apply(&ctx)
 				}
 				if target != "" {
-					encoded, err := text.ParseTargetString(target)
+					strStart := len(newString)
+					var err error
+					newString, err = text.AppendTargetString(newString, target)
 					if err != nil {
 						return nil, 0, fmt.Errorf("表 %s 行 %d 列 %d 编码文本失败: %w", tableName, rowIndex, sc.col, err)
 					}
-					if err := text.ValidateSeString(encoded); err != nil {
+					if err := text.ValidateSeString(newString[strStart:]); err != nil {
 						return nil, 0, fmt.Errorf("表 %s 行 %d 列 %d 控制码校验失败: %w", tableName, rowIndex, sc.col, err)
 					}
-					newString = append(newString, encoded...)
 					replaced = true
 				}
 			}
@@ -497,10 +512,11 @@ func buildEntries(exh *exd.EXHF, file *exd.File, tableName string,
 		if paddingSize == 0 {
 			paddingSize = 4
 		}
-		body := make([]byte, bodyLen+paddingSize)
-		copy(body, chunk)
-		copy(body[len(chunk):], newString)
-		out[rowIndex] = body
+		off := len(arena)
+		arena = append(arena, chunk...)
+		arena = append(arena, newString...)
+		arena = append(arena, zeroPad[:paddingSize]...)
+		out[rowIndex] = arena[off:len(arena):len(arena)]
 		processed++
 	}
 	return out, processed, nil
@@ -621,46 +637,137 @@ func ReplaceFontWithUndo(ctx context.Context, indexPath, fontDir string, progres
 	}
 	datWriter := bufio.NewWriterSize(datFile, 4<<20)
 
-	pending := make([]pendingOffset, 0, len(fonts))
+	type fontTask struct {
+		idx   int
+		name  string
+		entry *sqpack.IndexFile
+	}
+	type fontResult struct {
+		idx   int
+		name  string
+		entry *sqpack.IndexFile
+		block []byte
+		err   error
+	}
+
+	tasks := make([]fontTask, len(fonts))
 	for i, name := range fonts {
-		if ctx != nil && ctx.Err() != nil {
-			_ = datWriter.Flush()
-			return stats, ctx.Err()
-		}
-		progress(i+1, len(fonts), name)
 		entry := folder.Files[sqpack.ComputeCRCString(name)]
 		if entry == nil {
-			_ = datWriter.Flush()
 			return stats, fmt.Errorf("index 中不存在字体文件: %s", name)
 		}
-		data, err := os.ReadFile(filepath.Join(fontDir, name))
-		if err != nil {
-			_ = datWriter.Flush()
-			return stats, fmt.Errorf("读取字体失败 %s: %w", name, err)
+		tasks[i] = fontTask{idx: i, name: name, entry: entry}
+	}
+
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	workCtx, cancelWork := context.WithCancel(parentCtx)
+	defer cancelWork()
+
+	// 限制文件级并发为 4，兼顾小 .fdt 并发打包与大 .tex 内存峰值控制。
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 4 {
+		workers = 4
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(tasks) && len(tasks) > 0 {
+		workers = len(tasks)
+	}
+
+	jobCh := make(chan fontTask, len(tasks))
+	for _, t := range tasks {
+		jobCh <- t
+	}
+	close(jobCh)
+
+	resCh := make(chan fontResult, workers*2)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for t := range jobCh {
+				if workCtx.Err() != nil {
+					return
+				}
+				data, err := os.ReadFile(filepath.Join(fontDir, t.name))
+				if err != nil {
+					resCh <- fontResult{idx: t.idx, name: t.name, err: fmt.Errorf("读取字体失败 %s: %w", t.name, err)}
+					return
+				}
+				var block []byte
+				if strings.HasSuffix(strings.ToLower(t.name), ".tex") {
+					block, err = sqpack.BuildTexBlock(data)
+				} else {
+					block, err = sqpack.BuildBinaryBlock(data)
+				}
+				if err != nil {
+					resCh <- fontResult{idx: t.idx, name: t.name, err: fmt.Errorf("构建字体块失败 %s: %w", t.name, err)}
+					return
+				}
+				select {
+				case resCh <- fontResult{idx: t.idx, name: t.name, entry: t.entry, block: block}:
+				case <-workCtx.Done():
+					return
+				}
+			}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(resCh)
+	}()
+
+	pending := make([]pendingOffset, 0, len(fonts))
+	ready := make(map[int]fontResult, workers*2)
+	nextIdx := 0
+	var firstErr error
+	for r := range resCh {
+		if firstErr != nil {
+			continue
 		}
-		var block []byte
-		if strings.HasSuffix(strings.ToLower(name), ".tex") {
-			block, err = sqpack.BuildTexBlock(data)
-		} else {
-			block, err = sqpack.BuildBinaryBlock(data)
+		if r.err != nil {
+			firstErr = r.err
+			cancelWork()
+			continue
 		}
-		if err != nil {
-			_ = datWriter.Flush()
-			return stats, fmt.Errorf("构建字体块失败 %s: %w", name, err)
+		ready[r.idx] = r
+		for {
+			cur, ok := ready[nextIdx]
+			if !ok {
+				break
+			}
+			delete(ready, nextIdx)
+			progress(nextIdx+1, len(fonts), cur.name)
+			if datLength+int64(len(cur.block)) > maxDatFileSize {
+				firstErr = fmt.Errorf("字体 dat0 (%s) 追加后将超过 2GB 上限 (%d 字节)，请先还原原版客户端后重新汉化", dat0Path, datLength+int64(len(cur.block)))
+				cancelWork()
+				break
+			}
+			undo.MarkDatWritten()
+			if _, err := datWriter.Write(cur.block); err != nil {
+				firstErr = fmt.Errorf("写入字体 dat0 (%s, %s, off=%d) 失败: %w", dat0Path, cur.name, datLength, err)
+				cancelWork()
+				break
+			}
+			pending = append(pending, pendingOffset{entry: cur.entry, offset: datLength / 8})
+			datLength += int64(len(cur.block))
+			stats.AppendedBytes += int64(len(cur.block))
+			stats.Files++
+			nextIdx++
 		}
-		if datLength+int64(len(block)) > maxDatFileSize {
-			_ = datWriter.Flush()
-			return stats, fmt.Errorf("字体 dat0 (%s) 追加后将超过 2GB 上限 (%d 字节)，请先还原原版客户端后重新汉化", dat0Path, datLength+int64(len(block)))
-		}
-		undo.MarkDatWritten()
-		if _, err := datWriter.Write(block); err != nil {
-			_ = datWriter.Flush()
-			return stats, fmt.Errorf("写入字体 dat0 (%s, %s, off=%d) 失败: %w", dat0Path, name, datLength, err)
-		}
-		pending = append(pending, pendingOffset{entry: entry, offset: datLength / 8})
-		datLength += int64(len(block))
-		stats.AppendedBytes += int64(len(block))
-		stats.Files++
+	}
+	if firstErr != nil {
+		_ = datWriter.Flush()
+		return stats, firstErr
+	}
+	if err := parentCtx.Err(); err != nil {
+		_ = datWriter.Flush()
+		return stats, err
 	}
 	if err := datWriter.Flush(); err != nil {
 		return stats, fmt.Errorf("刷新字体 dat0 (%s) 写入缓冲失败: %w", dat0Path, err)
@@ -735,6 +842,7 @@ func datPathFor(indexPath string, datNum int) string {
 }
 
 type datCache struct {
+	mu    sync.RWMutex
 	files map[string]*sqpack.DatFile
 }
 
@@ -743,20 +851,32 @@ func newDatCache() *datCache { return &datCache{files: make(map[string]*sqpack.D
 func (c *datCache) extract(indexPath string, dataOffset int32) ([]byte, error) {
 	datNum, aligned := sqpack.DatNumAndAlignedOffset(dataOffset)
 	path := datPathFor(indexPath, datNum)
+
+	c.mu.RLock()
 	dat := c.files[path]
+	c.mu.RUnlock()
+
 	if dat == nil {
-		var err error
-		dat, err = sqpack.OpenDat(path)
-		if err != nil {
-			return nil, err
+		c.mu.Lock()
+		dat = c.files[path]
+		if dat == nil {
+			var err error
+			dat, err = sqpack.OpenDat(path)
+			if err != nil {
+				c.mu.Unlock()
+				return nil, err
+			}
+			c.files[path] = dat
 		}
-		c.files[path] = dat
+		c.mu.Unlock()
 	}
 	return dat.ExtractFile(aligned)
 }
 
 // Close 释放缓存中的 dat 句柄。
 func (c *datCache) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for _, f := range c.files {
 		_ = f.Close()
 	}

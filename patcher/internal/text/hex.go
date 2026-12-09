@@ -20,15 +20,19 @@ var ErrUnclosedHexTag = errors.New("未闭合的 <hex:...> 标签")
 // 没有冒号的写法按普通文本处理；标签没有闭合、嵌套或载荷不是合法十六进制时
 // 返回错误，避免把半截标签当文本写进游戏。
 func ParseTargetString(s string) ([]byte, error) {
-	var out []byte
+	return AppendTargetString(nil, s)
+}
+
+// AppendTargetString 将 CSV 单元格中的 <hex:...> 标签解码后追加到 dst，避免热路径额外分配。
+func AppendTargetString(dst []byte, s string) ([]byte, error) {
 	for i := 0; i < len(s); {
 		rel := strings.Index(s[i:], "<hex:")
 		if rel < 0 {
-			out = append(out, s[i:]...)
+			dst = append(dst, s[i:]...)
 			break
 		}
 		start := i + rel
-		out = append(out, s[i:start]...)
+		dst = append(dst, s[i:start]...)
 
 		end := strings.IndexByte(s[start+len("<hex:"):], '>')
 		if end < 0 {
@@ -42,10 +46,10 @@ func ParseTargetString(s string) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: %s", err, s)
 		}
-		out = append(out, decoded...)
+		dst = append(dst, decoded...)
 		i = start + len("<hex:") + end + 1
 	}
-	return out, nil
+	return dst, nil
 }
 
 func decodeHex(s string) ([]byte, error) {
