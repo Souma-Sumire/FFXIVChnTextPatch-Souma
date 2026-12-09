@@ -1090,6 +1090,25 @@ func tablesDocUsable(resourceDir string) bool {
 	return len(doc.Files) > 0 || len(doc.Tables) > 0
 }
 
+// PrepareFontPack 由界面在勾选替换字体、或把字体来源切回内置字体包时调用。
+// 只准备字体包，不顺带跑整次资源同步：字体很少变，为了它去校验 28MB 词条包既慢，
+// 又会让词条选择器上冒出「获取资源清单 / 校验词条」，误以为在重下词条。
+func (a *App) PrepareFontPack() error {
+	if err := a.beginBusy(); err != nil {
+		return err
+	}
+	defer a.endBusy()
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := a.ensureFontPackReady(ctx, a.resourceDir()); err != nil {
+		a.emitDiag("准备内置字体包失败：%v", err)
+		return err
+	}
+	return nil
+}
+
 // SyncBuiltinResource 由界面显式触发一次内置资源同步，用于首次运行或资源缺失。
 // withFont 由界面按当前选择传入：没勾选替换字体、或字体来源是自定义方案时不必下载字体包。
 func (a *App) SyncBuiltinResource(withFont bool) error {

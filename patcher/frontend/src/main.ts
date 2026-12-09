@@ -384,6 +384,7 @@ interface GoApp {
   GetRules(): Promise<RuleMeta[]>;
   SaveConfig(config: AppConfig): Promise<void>;
   SyncBuiltinResource(withFont: boolean): Promise<void>;
+  PrepareFontPack(): Promise<void>;
   EnsureTableDoc(): Promise<boolean>;
   GetCSVContext(language: string): Promise<CSVContext>;
   SetCSVSelection(language: string, path: string): Promise<CSVContext>;
@@ -583,7 +584,10 @@ const el = {
   fontBuildBar: byId("font-build-bar"),
   fontBuildStatus: byId("font-build-status"),
   fontPresetSummary: byId("font-preset-summary"),
-  fontSource: byId<HTMLSelectElement>("font-source"),
+  fontSource: byId<HTMLButtonElement>("font-source-trigger"),
+  fontSourceSummary: byId("font-source-summary"),
+  fontSourceBar: byId("font-source-bar"),
+  fontSourceMenu: byId("font-source-menu"),
   fontEditorAlert: byId("font-editor-alert"),
   fontEditorAlertText: byId("font-editor-alert-text"),
   csvPicker: byId("csv-picker"),
@@ -1841,7 +1845,8 @@ async function loadBootstrap(): Promise<void> {
   el.gamePath.value = currentGameDir();
   el.replaceText.checked = config.replaceText;
   el.replaceFont.checked = config.replaceFont;
-  el.fontSource.value = config.fontSource === "compile" ? "compile" : "package";
+  renderFontSourceTrigger();
+  renderFontSourceMenu();
   updateTextScopeState();
   updateFontUiAssetState();
 
@@ -2999,6 +3004,95 @@ function wantFontPack(): boolean {
   return config.replaceFont && fontSourceMode() === "package";
 }
 
+const FONT_SOURCE_OPTIONS: { value: "package" | "compile"; label: string }[] = [
+  { value: "package", label: "内置字体包" },
+  { value: "compile", label: "自定义方案" },
+];
+
+// renderFontSourceTrigger 把当前来源写到下拉按钮上；同步期间由 renderFontPackProgress 接管文字。
+function renderFontSourceTrigger(): void {
+  const mode = fontSourceMode();
+  const option = FONT_SOURCE_OPTIONS.find((item) => item.value === mode);
+  el.fontSourceSummary.textContent = option?.label ?? "内置字体包";
+}
+
+function renderFontSourceMenu(): void {
+  el.fontSourceMenu.replaceChildren();
+  for (const option of FONT_SOURCE_OPTIONS) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "font-source-option";
+    row.setAttribute("role", "option");
+    row.dataset.value = option.value;
+    row.textContent = option.label;
+    const active = fontSourceMode() === option.value;
+    row.classList.toggle("is-active", active);
+    row.setAttribute("aria-selected", String(active));
+    el.fontSourceMenu.append(row);
+  }
+}
+
+function toggleFontSourceMenu(open?: boolean): void {
+  if (el.fontSource.disabled) {
+    return;
+  }
+  const shouldOpen = open !== undefined ? open : el.fontSourceMenu.classList.contains("hidden");
+  if (shouldOpen) {
+    const rect = el.fontSource.getBoundingClientRect();
+    const spaceBelow = window.innerHeight - rect.bottom;
+    el.fontSourceMenu.classList.toggle("dropup", spaceBelow < 110 && rect.top > spaceBelow);
+  }
+  el.fontSourceMenu.classList.toggle("hidden", !shouldOpen);
+  el.fontSource.setAttribute("aria-expanded", String(shouldOpen));
+}
+
+function setFontSource(mode: "package" | "compile"): void {
+  toggleFontSourceMenu(false);
+  if (fontSourceMode() === mode) {
+    return;
+  }
+  config.fontSource = mode;
+  renderFontSourceTrigger();
+  renderFontSourceMenu();
+  updateFontUiAssetState();
+  void refreshFontBuild();
+  void persistConfig();
+  // 切回内置字体包同样提前准备，与勾选字体一样的道理。
+  if (wantFontPack()) {
+    void syncFontPackOnly();
+  }
+}
+
+// 内置字体包的下载与解压进度压在自己的下拉按钮上，和词条选择器同一套观感：
+// 文字换成当前阶段，底边一条细进度条。
+function renderFontPackProgress(ev: PatchProgressEvent): void {
+  const detail = ev.detail || "准备字体包";
+  el.fontSource.classList.add("is-syncing");
+  // 进度期间不让改来源：文字已经被进度占用，此时切换只会让人看不清当前选了什么。
+  el.fontSource.disabled = true;
+  if (ev.total > 0) {
+    const pct = Math.min(100, Math.max(0, (ev.done / ev.total) * 100));
+    el.fontSourceSummary.textContent = `${detail} ${pct.toFixed(0)}%`;
+    el.fontSourceBar.classList.remove("is-pending");
+    el.fontSourceBar.style.width = `${pct.toFixed(1)}%`;
+  } else {
+    el.fontSourceSummary.textContent = `${detail}…`;
+    el.fontSourceBar.classList.add("is-pending");
+  }
+}
+
+function clearFontPackProgress(): void {
+  const wasSyncing = el.fontSource.classList.contains("is-syncing");
+  el.fontSource.classList.remove("is-syncing");
+  el.fontSourceBar.classList.remove("is-pending");
+  el.fontSourceBar.style.width = "0%";
+  renderFontSourceTrigger();
+  if (wasSyncing) {
+    // 进度期间是强制禁用的，结束后按「有没有勾选字体」重新算一遍。
+    updateFontUiAssetState();
+  }
+}
+
 // syncBuiltinResource 同步并校验内置资源（词条、规则、表清单与字体包），进度压在选择器上；
 // 当前用的是自定义词条时只在后台进行，不占用选择器文字。
 async function syncBuiltinResource(): Promise<void> {
@@ -3027,8 +3121,27 @@ async function syncBuiltinResource(): Promise<void> {
     if (showOnPicker) {
       endCSVBusy();
     }
+    clearFontPackProgress();
     clearCSVSyncState();
     renderCSVMenu();
+  }
+}
+
+// syncFontPackOnly 只准备内置字体包，用于勾选替换字体或切回内置字体包。
+// 不走整次资源同步：词条、规则、表清单都不在这次动作的意图里，
+// 让选择器显示「获取资源清单 / 校验词条」会让人以为词条在重下。
+async function syncFontPackOnly(): Promise<void> {
+  if (busy || syncingResource || csvBusyText) {
+    return;
+  }
+  setResourceSyncing(true);
+  try {
+    await call("PrepareFontPack");
+  } catch (err) {
+    log(`内置字体包准备失败：${describeError(err)}`, "warn", "字体");
+  } finally {
+    setResourceSyncing(false);
+    clearFontPackProgress();
   }
 }
 
@@ -3300,6 +3413,9 @@ function updateFontUiAssetState(): void {
   }
   renderFontAlert();
   el.fontSource.disabled = !isEnabled;
+  if (!isEnabled) {
+    toggleFontSourceMenu(false);
+  }
   // 字体来源的标签跟下拉一起变灰，和上面的「词条目录」保持同一种禁用外观。
   el.fontSource.closest(".font-source-inline")?.classList.toggle("disabled", !isEnabled);
   renderFontBuildState();
@@ -7598,18 +7714,21 @@ function wireEvents(): void {
     void persistConfig();
     // 刚勾上字体就先把字体包备好，免得开始汉化后才联网下载。
     if (wantFontPack()) {
-      void syncBuiltinResource();
+      void syncFontPackOnly();
     }
   });
 
-  el.fontSource.addEventListener("change", () => {
-    config.fontSource = el.fontSource.value === "compile" ? "compile" : "package";
-    updateFontUiAssetState();
-    void refreshFontBuild();
-    void persistConfig();
-    // 切回内置字体包同样提前准备，与勾选字体一样的道理。
-    if (wantFontPack()) {
-      void syncBuiltinResource();
+  el.fontSource.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleFontSourceMenu();
+  });
+
+  el.fontSourceMenu.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const target = (e.target as HTMLElement | null)?.closest<HTMLElement>(".font-source-option");
+    const value = target?.dataset.value;
+    if (value === "package" || value === "compile") {
+      setFontSource(value);
     }
   });
 
@@ -7668,6 +7787,7 @@ function wireEvents(): void {
     toggleTargetLangMenu(false);
     toggleCSVMenu(false);
     toggleRulesMenu(false);
+    toggleFontSourceMenu(false);
   });
 
   el.btnBackWorkbench.addEventListener("click", () => {
@@ -8138,6 +8258,9 @@ function wireEvents(): void {
       } else if (!el.rulesMenu.classList.contains("hidden")) {
         ev.preventDefault();
         toggleRulesMenu(false);
+      } else if (!el.fontSourceMenu.classList.contains("hidden")) {
+        ev.preventDefault();
+        toggleFontSourceMenu(false);
       } else if (subEditorOpen || !el.fontElementModal.classList.contains("hidden")) {
         ev.preventDefault();
         closeElementEditorModal(false);
@@ -8836,8 +8959,8 @@ function wireRuntimeEvents(): void {
     }
   });
 
-  // 内置资源同步的进度直接压在选择器上（词条与字体包共用一次同步）；
-  // 汉化期间触发的资源补齐走顶部进度条，不占用选择器文字。
+  // 内置资源同步的进度分两处显示：词条/规则/表清单压在选择器上，字体包压在字体来源旁；
+  // 汉化期间触发的资源补齐走顶部进度条，不占用这两处文字。
   let pendingResourceProgress: PatchProgressEvent | null = null;
   let resourceRafId = 0;
   onEvent("resource-progress", (data) => {
@@ -8849,18 +8972,29 @@ function wireRuntimeEvents(): void {
         const current = pendingResourceProgress;
         if (!current) return;
         if (!isPatching && !syncingResource) return;
-        // 内置资源的同步进度直接压在选择器文字上，文案用后端给的当前阶段。
-        if (syncingResource && !bootstrap?.csv.selected) {
-          el.csvTrigger.classList.add("is-syncing");
-          const detail = current.detail || "同步资源";
-          if (current.total > 0) {
-            const pct = Math.min(100, Math.max(0, (current.done / current.total) * 100));
-            el.csvSummary.textContent = `${detail} ${pct.toFixed(0)}%`;
-            el.csvSyncBar.classList.remove("is-pending");
-            el.csvSyncBar.style.width = `${pct.toFixed(1)}%`;
-          } else {
-            el.csvSummary.textContent = `${detail}…`;
-            el.csvSyncBar.classList.add("is-pending");
+        if (syncingResource) {
+          if (current.stage === "font") {
+            renderFontPackProgress(current);
+            if (!bootstrap?.csv.selected) {
+              // 词条已下完，选择器不再显示进度，避免停在「下载 CSV 快照包 100%」。
+              el.csvTrigger.classList.remove("is-syncing");
+              el.csvSyncBar.classList.remove("is-pending");
+              el.csvSyncBar.style.width = "0%";
+              el.csvSummary.textContent = "内置词条 已就绪";
+            }
+          } else if (!bootstrap?.csv.selected) {
+            clearFontPackProgress();
+            el.csvTrigger.classList.add("is-syncing");
+            const detail = current.detail || "同步资源";
+            if (current.total > 0) {
+              const pct = Math.min(100, Math.max(0, (current.done / current.total) * 100));
+              el.csvSummary.textContent = `${detail} ${pct.toFixed(0)}%`;
+              el.csvSyncBar.classList.remove("is-pending");
+              el.csvSyncBar.style.width = `${pct.toFixed(1)}%`;
+            } else {
+              el.csvSummary.textContent = `${detail}…`;
+              el.csvSyncBar.classList.add("is-pending");
+            }
           }
         }
         if (!isPatching) return;

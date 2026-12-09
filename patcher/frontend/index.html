@@ -100,10 +100,14 @@
               </label>
 
               <div class="font-source-inline">
-                <select id="font-source" class="select font-source-select" aria-label="字体来源">
-                  <option value="package">内置字体包</option>
-                  <option value="compile">自定义方案</option>
-                </select>
+                <div class="multiselect font-source-multiselect">
+                  <button type="button" id="font-source-trigger" class="select font-source-trigger" aria-haspopup="listbox"
+                    aria-expanded="false" aria-label="字体来源">
+                    <span id="font-source-summary">内置字体包</span>
+                    <span id="font-source-bar" class="csv-sync-bar" aria-hidden="true"></span>
+                  </button>
+                  <div id="font-source-menu" class="multiselect-menu font-source-menu hidden" role="listbox"></div>
+                </div>
               </div>
 
               <div class="font-preset-inline font-preset-control">

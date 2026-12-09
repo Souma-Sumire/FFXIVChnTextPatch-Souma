@@ -805,11 +805,13 @@ svg {
   opacity: 0;
 }
 
-.csv-select-trigger.is-syncing .csv-sync-bar {
+.csv-select-trigger.is-syncing .csv-sync-bar,
+.font-source-trigger.is-syncing .csv-sync-bar {
   opacity: 1;
 }
 
-.csv-select-trigger.is-syncing .csv-sync-bar.is-pending {
+.csv-select-trigger.is-syncing .csv-sync-bar.is-pending,
+.font-source-trigger.is-syncing .csv-sync-bar.is-pending {
   width: 100% !important;
   opacity: 0.55;
 }
@@ -4377,9 +4379,67 @@ body.row-resizing * {
   cursor: not-allowed;
 }
 
-.font-source-select {
-  width: 220px;
+/* 字体来源也是自绘下拉：进度要压在触发按钮上，原生 select 没法改写文字和底边。 */
+.font-source-multiselect {
+  position: relative;
+  display: inline-flex;
+}
+
+.font-source-trigger {
+  position: relative;
   height: 28px;
+  width: 220px;
+  min-width: 220px;
+  max-width: 220px;
+  font-size: var(--fs-body);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: left;
+}
+
+.font-source-trigger:disabled {
+  opacity: 1;
+  cursor: not-allowed;
+  color: var(--text);
+}
+
+.font-source-trigger.is-syncing:disabled {
+  cursor: progress;
+}
+
+.font-source-menu {
+  left: 0;
+  right: auto;
+  width: 220px;
+  min-width: 220px;
+}
+
+.font-source-menu.dropup {
+  top: auto;
+  bottom: calc(100% + 4px);
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.font-source-option {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-body);
+  text-align: left;
+  cursor: pointer;
+}
+
+.font-source-option:hover {
+  background-color: var(--bg-hover);
+}
+
+.font-source-option.is-active {
+  color: var(--accent);
 }
 
 .font-preset-control {
