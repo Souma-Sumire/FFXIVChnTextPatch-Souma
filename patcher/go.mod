@@ -4,6 +4,7 @@ go 1.27.3
 
 require (
 	github.com/egoist/mygo v0.10.0
+	github.com/klauspost/compress v1.20.5
 	github.com/longbridgeapp/opencc v0.3.10
 	golang.org/x/sys v0.48.0
 )
