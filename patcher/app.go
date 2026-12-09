@@ -2324,10 +2324,9 @@ func (a *App) StartPatch(req PatchRequest) (resp PatchResponse, err error) {
 	if err != nil {
 		return resp, err
 	}
-	if !customCSV {
-		if st, statErr := os.Stat(csvDir); statErr != nil || !st.IsDir() {
-			return resp, fmt.Errorf("本地缺少内置词条数据，请联网同步后再试")
-		}
+	// 内置词条既可能是散落目录，也可能是 rawexd.zip，两者都算就绪。
+	if !customCSV && !hasBuiltinCSV(resourceDir) {
+		return resp, fmt.Errorf("本地缺少内置词条数据，请联网同步后再试")
 	}
 
 	if a.updater.LocalOnly {
