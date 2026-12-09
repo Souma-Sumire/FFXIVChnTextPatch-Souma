@@ -41,7 +41,7 @@ MyGo，纯 Go 无 CGO 加原生 TypeScript，打包成一个 `FFXIVChnTextPatch-
 本地是这样：
 
 ```text
-resource/                   rawexd/（7114 个 CSV）、font/、rules.json、tables.json、manifest.json
+resource/                   rawexd.zip（内置词条，直读免解压；开发构建读 rawexd/）、font/、rules.json、tables.json、manifest.json
 backup/global|chs|tc|ko/    6 个 sqpack 加 meta.json（版本号、每个文件的 SHA256）
 fontchanger/                编译组件，带自己的 config.json
 config.json                 主程序配置
@@ -60,6 +60,7 @@ config.json                 主程序配置
 5. 只撤这次真写过的文件组。只勾了文本，字体就别动。
 6. 字体来源 `package` 和 `compile` 二选一，失败就中止，不自动换另一种。这个判断得在写任何客户端文件之前做完。
 7. 读到畸形的 sqpack 直接报错，不 panic，也不按头里声明的长度去分配内存。
+8. 读取 dat 使用只读 mmap，替换读盘阶段结束后必须立即解除映射，否则 Windows 下回滚截断会因映射占用失败。
 
 ## 区服差异
 
@@ -74,7 +75,7 @@ config.json                 主程序配置
 ## 已知陷阱
 
 - 自定义词条目录按路径精确匹配，macOS 分大小写，文件名和表名大小写对不上就读不到。
-- `rawexd.zip`（28MB）和 `.verify.json` 会一直躺着。后者删了只是下次启动多做一次完整校验。
+- 内置词条直接从 `rawexd.zip`（约 28MB）读取，仅在用户制作自定义副本时展开为散落 CSV；`.verify.json` 删了只是下次启动重算一次 SHA256。
 - 版本号只认 `patcher-v*`。仓库里还有旧 Java 版汉化器的 `v2.x` tag，按「x.y.z 就算新版本」判断会误报升级。
 - macOS 上没有自定义字体方案，也没有自动更新，只能用内置字体包加手动下载。
 - 进程被强杀就来不及撤销，但两步提交保证索引不会指向没落盘的数据，剩下的 dat 空洞下次汉化前的还原会盖掉。
