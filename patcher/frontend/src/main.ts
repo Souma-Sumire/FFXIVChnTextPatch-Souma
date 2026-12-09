@@ -1922,12 +1922,22 @@ function updateRulesSummary(): void {
   el.rulesSummary.textContent = `附加规则(${activeCount})`;
 }
 
+// closeMenusExcept 保证工作台的下拉菜单同一时刻只展开一个。
+// 各 trigger 都会 stopPropagation，文档级点击收不到，所以打开新菜单时得显式关掉其他菜单。
+function closeMenusExcept(keep: HTMLElement): void {
+  if (keep !== el.csvMenu) toggleCSVMenu(false);
+  if (keep !== el.rulesMenu) toggleRulesMenu(false);
+  if (keep !== el.targetLangMenu) toggleTargetLangMenu(false);
+  if (keep !== el.fontSourceMenu) toggleFontSourceMenu(false);
+}
+
 function toggleRulesMenu(open?: boolean): void {
-  if (busy || Boolean(csvBusyText)) {
-    return;
-  }
   const shouldOpen = open !== undefined ? open : el.rulesMenu.classList.contains("hidden");
   if (shouldOpen) {
+    if (busy || Boolean(csvBusyText)) {
+      return;
+    }
+    closeMenusExcept(el.rulesMenu);
     const rect = el.rulesTrigger.getBoundingClientRect();
     const spaceBelow = window.innerHeight - rect.bottom;
     const spaceAbove = rect.top;
@@ -2246,6 +2256,9 @@ function renderTargetLangs(): void {
 
 function toggleTargetLangMenu(open?: boolean): void {
   const shouldOpen = open !== undefined ? open : el.targetLangMenu.classList.contains("hidden");
+  if (shouldOpen) {
+    closeMenusExcept(el.targetLangMenu);
+  }
   el.targetLangMenu.classList.toggle("hidden", !shouldOpen);
   el.targetLangTrigger.setAttribute("aria-expanded", String(shouldOpen));
 }
@@ -2816,11 +2829,13 @@ async function saveCSVMeta(path: string, title: string, desc: string): Promise<v
 }
 
 function toggleCSVMenu(open?: boolean): void {
-  if (csvBusyText) {
-    return;
-  }
   const shouldOpen = open !== undefined ? open : el.csvMenu.classList.contains("hidden");
-  if (!shouldOpen) {
+  if (shouldOpen) {
+    if (csvBusyText) {
+      return;
+    }
+    closeMenusExcept(el.csvMenu);
+  } else {
     closeCSVDeletePopover();
   }
   el.csvMenu.classList.toggle("hidden", !shouldOpen);
@@ -3033,11 +3048,12 @@ function renderFontSourceMenu(): void {
 }
 
 function toggleFontSourceMenu(open?: boolean): void {
-  if (el.fontSource.disabled) {
-    return;
-  }
   const shouldOpen = open !== undefined ? open : el.fontSourceMenu.classList.contains("hidden");
   if (shouldOpen) {
+    if (el.fontSource.disabled) {
+      return;
+    }
+    closeMenusExcept(el.fontSourceMenu);
     const rect = el.fontSource.getBoundingClientRect();
     const spaceBelow = window.innerHeight - rect.bottom;
     el.fontSourceMenu.classList.toggle("dropup", spaceBelow < 110 && rect.top > spaceBelow);
