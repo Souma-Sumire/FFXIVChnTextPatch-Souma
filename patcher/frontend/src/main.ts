@@ -8991,7 +8991,9 @@ function wireRuntimeEvents(): void {
         if (syncingResource) {
           if (current.stage === "font") {
             renderFontPackProgress(current);
-            if (!bootstrap?.csv.selected) {
+            // 只有这次同步接管了选择器（csvBusyText 非空）才写回常态文字；
+            // 单独准备字体包时词条选择器本来就没在同步，不能替它改文案。
+            if (csvBusyText && !bootstrap?.csv.selected) {
               // 词条这一项已经走完，选择器直接回到常态：收掉进度条，文字写回与
               // renderCSVTrigger 相同的「内置词条」。中途若换成临时字样，
               // 收尾时再变回常态又是一次闪动。
